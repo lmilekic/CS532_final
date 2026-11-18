@@ -1,0 +1,302 @@
+#ifndef CACHE_H
+#define CACHE_H
+
+#include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <iomanip>
+#include <iostream>
+#include <list>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+enum class ReplPolicy { LRU, FIFO, RANDOM };
+enum class OutputFormat { TEXT, JSON, CSV };
+
+// ---- 16-Byte Binary Trace Record -------------------------------------------
+#pragma pack(push, 1)
+struct TraceEntry {
+    uint8_t  op;          // Byte  0:      0 = Read, 1 = Write[cite: 1]
+    uint8_t  core_id;     // Byte  1:      Core identifier[cite: 1]
+    uint16_t size;        // Bytes 2..3:   Access size in bytes[cite: 1]
+    uint32_t tensor_tag;  // Bytes 4..7:   1 = Activations, 2 = Weights, 3 = Outputs[cite: 1]
+    uint64_t address;     // Bytes 8..15:  64-bit memory address[cite: 1]
+};
+#pragma pack(pop)
+static_assert(sizeof(TraceEntry) == 16, "TraceEntry must be exactly 16 bytes");
+
+// ---- Safe Bitmask Helper (avoids 1ULL << 64 UB) ----------------------------
+inline uint64_t make_mask(uint32_t bits) {
+    if (bits == 0) return 0ULL;
+    if (bits >= 64) return ~0ULL;
+    return (1ULL << bits) - 1ULL;
+}
+
+// ---- Config + decode --------------------------------------------------------
+struct CacheConfig {
+    uint64_t cache_size = 32768;
+    uint64_t line_size = 64;
+    uint32_t associativity = 8;
+    ReplPolicy policy = ReplPolicy::LRU;
+    bool flush_at_end = false;
+
+    std::string trace_path = "";
+    OutputFormat out_fmt = OutputFormat::TEXT;
+    bool csv_header = true;
+    uint64_t dump_entries = 0;
+
+    uint64_t num_sets = 0;
+    uint32_t offset_bits = 0;
+    uint32_t index_bits = 0;
+
+    static uint32_t log2_of(uint64_t x) {
+        uint32_t n = 0;
+        while (x > 1) { x >>= 1; ++n; }
+        return n;
+    }
+    static bool is_power_of_two(uint64_t x) { return x != 0 && (x & (x - 1)) == 0; }
+
+    bool finalize() {
+        if (!is_power_of_two(line_size) || associativity == 0) return false;
+        if (cache_size % (line_size * associativity) != 0) return false;
+        num_sets = cache_size / (line_size * associativity);
+        if (!is_power_of_two(num_sets)) return false;
+        offset_bits = log2_of(line_size);
+        index_bits = log2_of(num_sets);
+        return true;
+    }
+
+    const char* policy_name() const {
+        switch (policy) {
+            case ReplPolicy::LRU:    return "LRU";
+            case ReplPolicy::FIFO:   return "FIFO";
+            case ReplPolicy::RANDOM: return "RANDOM";
+        }
+        return "UNKNOWN";
+    }
+};
+
+struct DecodedAddress { uint64_t tag, index, offset, block_addr; };
+
+inline DecodedAddress decode(uint64_t address, const CacheConfig& cfg) {
+    DecodedAddress d;
+    d.offset = address & make_mask(cfg.offset_bits);
+    d.index = (address >> cfg.offset_bits) & make_mask(cfg.index_bits);
+    uint32_t tag_shift = cfg.offset_bits + cfg.index_bits;
+    d.tag = (tag_shift >= 64) ? 0ULL : (address >> tag_shift);
+    d.block_addr = (cfg.offset_bits >= 64) ? 0ULL : (address >> cfg.offset_bits);
+    return d;
+}
+
+// ---- Shadow Fully-Associative LRU Cache (for 3C classification) ------------
+class ShadowFullyAssocLRU {
+public:
+    explicit ShadowFullyAssocLRU(size_t total_lines) : capacity_(total_lines) {}
+
+    bool access(uint64_t block_addr) {
+        if (capacity_ == 0) return false;
+        auto it = map_.find(block_addr);
+        if (it != map_.end()) {
+            lru_list_.splice(lru_list_.begin(), lru_list_, it->second);
+            return true;
+        }
+        if (lru_list_.size() >= capacity_) {
+            uint64_t victim = lru_list_.back();
+            lru_list_.pop_back();
+            map_.erase(victim);
+        }
+        lru_list_.push_front(block_addr);
+        map_[block_addr] = lru_list_.begin();
+        return false;
+    }
+
+private:
+    size_t capacity_;
+    std::list<uint64_t> lru_list_;
+    std::unordered_map<uint64_t, std::list<uint64_t>::iterator> map_;
+};
+
+// ---- Counters ---------------------------------------------------------------
+struct Stats {
+    uint64_t total_requests = 0;
+    uint64_t line_accesses = 0;
+    uint64_t split_accesses = 0;
+
+    uint64_t read_hits = 0, write_hits = 0;
+    uint64_t read_misses = 0, write_misses = 0;
+
+    // 3C Miss Classification
+    uint64_t compulsory_misses = 0;
+    uint64_t capacity_misses = 0;
+    uint64_t conflict_misses = 0;
+
+    uint64_t clean_evictions = 0;
+    uint64_t dirty_evictions = 0;
+    uint64_t flushed_dirty_lines = 0;
+    uint64_t dram_bytes_read = 0;
+    uint64_t dram_bytes_written = 0;
+
+    double hit_rate() const {
+        uint64_t total = read_hits + write_hits + read_misses + write_misses;
+        return total == 0 ? 0.0 : static_cast<double>(read_hits + write_hits) / total;
+    }
+};
+
+// ---- One cache line ---------------------------------------------------------
+struct CacheLine {
+    uint64_t tag = 0;
+    bool valid = false;
+    bool dirty = false;
+    uint64_t lru_counter = 0;
+    uint64_t fifo_stamp = 0;
+};
+
+// ---- One set ----------------------------------------------------------------
+class CacheSet {
+public:
+    explicit CacheSet(uint32_t ways) : lines_(ways) {}
+
+    int find(uint64_t tag) const {
+        for (size_t way = 0; way < lines_.size(); ++way)
+            if (lines_[way].valid && lines_[way].tag == tag) return (int)way;
+        return -1;
+    }
+
+    int pick_victim(ReplPolicy policy, std::mt19937_64& rng) const {
+        for (size_t way = 0; way < lines_.size(); ++way)
+            if (!lines_[way].valid) return (int)way;
+        if (policy == ReplPolicy::RANDOM) return (int)(rng() % lines_.size());
+
+        int victim = 0;
+        for (size_t way = 1; way < lines_.size(); ++way) {
+            uint64_t cand = (policy == ReplPolicy::LRU) ? lines_[way].lru_counter : lines_[way].fifo_stamp;
+            uint64_t best = (policy == ReplPolicy::LRU) ? lines_[victim].lru_counter : lines_[victim].fifo_stamp;
+            if (cand < best) victim = (int)way;
+        }
+        return victim;
+    }
+
+    CacheLine& at(int way) { return lines_[way]; }
+    const CacheLine& at(int way) const { return lines_[way]; }
+    size_t num_ways() const { return lines_.size(); }
+
+private:
+    std::vector<CacheLine> lines_;
+};
+
+// ---- The whole cache --------------------------------------------------------
+class Cache {
+public:
+    explicit Cache(const CacheConfig& cfg)
+        : cfg_(cfg),
+          sets_(cfg.num_sets, CacheSet(cfg.associativity)),
+          shadow_fa_(cfg.cache_size / cfg.line_size),
+          rng_(42) {}
+
+    bool access(uint64_t address, uint32_t size, bool is_write) {
+        if (size == 0) size = 1;
+        ++stats_.total_requests;
+
+        uint64_t start_block = address >> cfg_.offset_bits;
+        uint64_t end_block = (address + size - 1) >> cfg_.offset_bits;
+
+        if (end_block > start_block) {
+            ++stats_.split_accesses;
+        }
+
+        bool all_hit = true;
+        for (uint64_t blk = start_block; blk <= end_block; ++blk) {
+            uint64_t line_addr = blk << cfg_.offset_bits;
+            if (!access_single_line(line_addr, is_write)) {
+                all_hit = false;
+            }
+        }
+        return all_hit;
+    }
+
+    void flush() {
+        for (auto& set : sets_) {
+            for (size_t w = 0; w < set.num_ways(); ++w) {
+                CacheLine& ln = set.at((int)w);
+                if (ln.valid && ln.dirty) {
+                    ++stats_.flushed_dirty_lines;
+                    stats_.dram_bytes_written += cfg_.line_size;
+                    ln.dirty = false;
+                }
+            }
+        }
+    }
+
+    const Stats& stats() const { return stats_; }
+
+private:
+    bool access_single_line(uint64_t line_aligned_addr, bool is_write) {
+        ++clock_;
+        ++stats_.line_accesses;
+
+        DecodedAddress d = decode(line_aligned_addr, cfg_);
+        CacheSet& set = sets_[d.index];
+
+        bool hit_in_fa = shadow_fa_.access(d.block_addr);
+        bool first_time_seen = seen_blocks_.insert(d.block_addr).second;
+
+        int way = set.find(d.tag);
+
+        // ---- HIT ----
+        if (way >= 0) {
+            CacheLine& ln = set.at(way);
+            ln.lru_counter = clock_;
+            if (is_write) {
+                ln.dirty = true;
+                ++stats_.write_hits;
+            } else {
+                ++stats_.read_hits;
+            }
+            return true;
+        }
+
+        // ---- MISS ----
+        if (is_write) ++stats_.write_misses; else ++stats_.read_misses;
+
+        if (first_time_seen) {
+            ++stats_.compulsory_misses;
+        } else if (hit_in_fa) {
+            ++stats_.conflict_misses;
+        } else {
+            ++stats_.capacity_misses;
+        }
+
+        int victim = set.pick_victim(cfg_.policy, rng_);
+        CacheLine& ln = set.at(victim);
+
+        if (ln.valid) {
+            if (ln.dirty) {
+                ++stats_.dirty_evictions;
+                stats_.dram_bytes_written += cfg_.line_size;
+            } else {
+                ++stats_.clean_evictions;
+            }
+        }
+
+        stats_.dram_bytes_read += cfg_.line_size;
+        ln.tag = d.tag;
+        ln.valid = true;
+        ln.dirty = is_write;
+        ln.lru_counter = clock_;
+        ln.fifo_stamp = clock_;
+        return false;
+    }
+
+    CacheConfig cfg_;
+    std::vector<CacheSet> sets_;
+    ShadowFullyAssocLRU shadow_fa_;
+    std::unordered_set<uint64_t> seen_blocks_;
+    std::mt19937_64 rng_;
+    uint64_t clock_ = 0;
+    Stats stats_;
+};
+
+#endif // CACHE_H
