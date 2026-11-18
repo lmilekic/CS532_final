@@ -228,3 +228,13 @@ void test_binary_trace_ingestion() {
 }
 
 int main() {
+    test_config_and_decode();
+    test_replacement_policies();
+    test_writeback_and_flush();
+    test_line_crossing_splits();
+    test_3c_classification();
+    test_binary_trace_ingestion();
+
+    std::cout << "All 6 cache unit tests passed!\n";
+    return 0;
+}
