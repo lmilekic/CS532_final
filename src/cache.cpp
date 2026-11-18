@@ -16,11 +16,11 @@ enum class OutputFormat { TEXT, JSON, CSV };
 // ---- 16-Byte Binary Trace Record -------------------------------------------
 #pragma pack(push, 1)
 struct TraceEntry {
-    uint64_t address;     // Bytes 0..7:   64-bit memory address[cite: 1]
-    uint8_t  op;          // Byte  8:      0 = Read, 1 = Write[cite: 1]
-    uint8_t  core_id;     // Byte  9:      Core identifier[cite: 1]
-    uint16_t size;        // Bytes 10..11: Access size in bytes[cite: 1]
-    uint32_t tensor_tag;  // Bytes 12..15: Tensor ID (0, 1, 2...)[cite: 1]
+    uint64_t address;     // Bytes 0..7:   64-bit memory address
+    uint8_t  op;          // Byte  8:      0 = Read, 1 = Write
+    uint8_t  core_id;     // Byte  9:      Core identifier
+    uint16_t size;        // Bytes 10..11: Access size in bytes
+    uint32_t tensor_tag;  // Bytes 12..15: Tensor ID (0, 1, 2...)
 };
 #pragma pack(pop)
 static_assert(sizeof(TraceEntry) == 16, "TraceEntry must be exactly 16 bytes");
