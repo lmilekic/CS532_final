@@ -14,6 +14,41 @@
 #include <unordered_set>
 #include <vector>
 
+inline std::string json_escape(const std::string& value) {
+    std::string escaped;
+    const char hex[] = "0123456789abcdef";
+    for (unsigned char ch : value) {
+        switch (ch) {
+            case '"': escaped += "\\\""; break;
+            case '\\': escaped += "\\\\"; break;
+            case '\b': escaped += "\\b"; break;
+            case '\f': escaped += "\\f"; break;
+            case '\n': escaped += "\\n"; break;
+            case '\r': escaped += "\\r"; break;
+            case '\t': escaped += "\\t"; break;
+            default:
+                if (ch < 0x20) {
+                    escaped += "\\u00";
+                    escaped += hex[ch >> 4];
+                    escaped += hex[ch & 0x0f];
+                } else {
+                    escaped += static_cast<char>(ch);
+                }
+        }
+    }
+    return escaped;
+}
+
+inline std::string csv_escape(const std::string& value) {
+    std::string escaped = "\"";
+    for (char ch : value) {
+        if (ch == '"') escaped += '"';
+        escaped += ch;
+    }
+    escaped += '"';
+    return escaped;
+}
+
 enum class ReplPolicy { LRU, FIFO, RANDOM };
 enum class OutputFormat { TEXT, JSON, CSV };
 
@@ -128,6 +163,8 @@ private:
 // ---- Counters ---------------------------------------------------------------
 struct Stats {
     uint64_t total_requests = 0;
+    uint64_t request_hits = 0;
+    uint64_t request_misses = 0;
     uint64_t line_accesses = 0;
     uint64_t split_accesses = 0;
 
@@ -145,10 +182,14 @@ struct Stats {
     uint64_t dram_bytes_read = 0;
     uint64_t dram_bytes_written = 0;
 
-    double hit_rate() const {
+    // Hit rate across individual cache-line accesses.
+    double line_hit_rate() const {
         uint64_t total = read_hits + write_hits + read_misses + write_misses;
         return total == 0 ? 0.0 : static_cast<double>(read_hits + write_hits) / total;
     }
+
+    // Kept as a source-compatible alias; this is also a line-based rate.
+    double hit_rate() const { return line_hit_rate(); }
 };
 
 // ---- One cache line ---------------------------------------------------------
@@ -226,6 +267,11 @@ public:
                 all_hit = false;
             }
             if (blk == end_block) break;
+        }
+        if (all_hit) {
+            ++stats_.request_hits;
+        } else {
+            ++stats_.request_misses;
         }
         return all_hit;
     }

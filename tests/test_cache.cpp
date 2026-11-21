@@ -60,6 +60,13 @@ void test_config_and_decode() {
     ASSERT_EQ(make_mask(6), 0x3FULL);
 }
 
+void test_output_path_escaping() {
+    ASSERT_EQ(json_escape("a\"b\\c\n\t"), "a\\\"b\\\\c\\n\\t");
+    ASSERT_EQ(json_escape(std::string("x") + char(1) + "y"), "x\\u0001y");
+    ASSERT_EQ(csv_escape("a,b\"c"), "\"a,b\"\"c\"");
+    ASSERT_EQ(csv_escape("plain"), "\"plain\"");
+}
+
 // 2. Replacement Policies: LRU vs. FIFO
 void test_replacement_policies() {
     // 128B cache, 64B line, 2-way => 1 set (2 ways total)
@@ -148,17 +155,24 @@ void test_line_crossing_splits() {
 
     Cache cache(cfg);
 
-    // 8-byte access at 0x3C spans [0x3C..0x3F] (line 0) and [0x40..0x43] (line 1)
+    // Warm line 0, then access across it and line 1: one line hit and one miss.
+    ASSERT_TRUE(!cache.access(0x00, 4, false));
     ASSERT_TRUE(!cache.access(0x3C, 8, false));
-    ASSERT_EQ(cache.stats().total_requests, 1ULL);
+    ASSERT_EQ(cache.stats().total_requests, 2ULL);
+    ASSERT_EQ(cache.stats().request_hits, 0ULL);
+    ASSERT_EQ(cache.stats().request_misses, 2ULL);
     ASSERT_EQ(cache.stats().split_accesses, 1ULL);
-    ASSERT_EQ(cache.stats().line_accesses, 2ULL);
+    ASSERT_EQ(cache.stats().line_accesses, 3ULL);
+    ASSERT_EQ(cache.stats().read_hits, 1ULL);
     ASSERT_EQ(cache.stats().read_misses, 2ULL);
     ASSERT_EQ(cache.stats().dram_bytes_read, 128ULL);
 
     // Re-accessing the same straddling address should hit both lines
     ASSERT_TRUE(cache.access(0x3C, 8, false));
-    ASSERT_EQ(cache.stats().read_hits, 2ULL);
+    ASSERT_EQ(cache.stats().request_hits, 1ULL);
+    ASSERT_EQ(cache.stats().request_misses, 2ULL);
+    ASSERT_EQ(cache.stats().read_hits, 3ULL);
+    ASSERT_TRUE(cache.stats().line_hit_rate() > 0.59 && cache.stats().line_hit_rate() < 0.61);
 }
 
 // 5. 3C Miss Classification (Compulsory, Conflict, Capacity)
@@ -236,12 +250,13 @@ void test_binary_trace_ingestion() {
 
 int main() {
     test_config_and_decode();
+    test_output_path_escaping();
     test_replacement_policies();
     test_writeback_and_flush();
     test_line_crossing_splits();
     test_3c_classification();
     test_binary_trace_ingestion();
 
-    std::cout << "All 6 cache unit tests passed!\n";
+    std::cout << "All 7 cache unit tests passed!\n";
     return 0;
 }

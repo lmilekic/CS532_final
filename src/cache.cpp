@@ -7,20 +7,22 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
     if (cfg.out_fmt == OutputFormat::JSON) {
         std::cout << std::fixed << std::setprecision(6)
                   << "{\n"
-                  << "  \"trace\": \"" << cfg.trace_path << "\",\n"
+                  << "  \"trace\": \"" << json_escape(cfg.trace_path) << "\",\n"
                   << "  \"cache_size\": " << cfg.cache_size << ",\n"
                   << "  \"line_size\": " << cfg.line_size << ",\n"
                   << "  \"associativity\": " << cfg.associativity << ",\n"
                   << "  \"num_sets\": " << cfg.num_sets << ",\n"
                   << "  \"policy\": \"" << cfg.policy_name() << "\",\n"
                   << "  \"total_requests\": " << s.total_requests << ",\n"
+                  << "  \"request_hits\": " << s.request_hits << ",\n"
+                  << "  \"request_misses\": " << s.request_misses << ",\n"
                   << "  \"line_accesses\": " << s.line_accesses << ",\n"
                   << "  \"split_accesses\": " << s.split_accesses << ",\n"
                   << "  \"read_hits\": " << s.read_hits << ",\n"
                   << "  \"write_hits\": " << s.write_hits << ",\n"
                   << "  \"read_misses\": " << s.read_misses << ",\n"
                   << "  \"write_misses\": " << s.write_misses << ",\n"
-                  << "  \"hit_rate\": " << s.hit_rate() << ",\n"
+                  << "  \"line_hit_rate\": " << s.line_hit_rate() << ",\n"
                   << "  \"compulsory_misses\": " << s.compulsory_misses << ",\n"
                   << "  \"conflict_misses\": " << s.conflict_misses << ",\n"
                   << "  \"capacity_misses\": " << s.capacity_misses << ",\n"
@@ -33,18 +35,19 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
     } else if (cfg.out_fmt == OutputFormat::CSV) {
         if (cfg.csv_header) {
             std::cout << "trace,cache_size,line_size,associativity,num_sets,policy,"
-                      << "total_requests,line_accesses,split_accesses,"
-                      << "read_hits,write_hits,read_misses,write_misses,hit_rate,"
+                      << "total_requests,request_hits,request_misses,line_accesses,split_accesses,"
+                      << "read_hits,write_hits,read_misses,write_misses,line_hit_rate,"
                       << "compulsory_misses,conflict_misses,capacity_misses,"
                       << "clean_evictions,dirty_evictions,flushed_dirty_lines,"
                       << "dram_bytes_read,dram_bytes_written\n";
         }
         std::cout << std::fixed << std::setprecision(6)
-                  << cfg.trace_path << "," << cfg.cache_size << "," << cfg.line_size << ","
+                  << csv_escape(cfg.trace_path) << "," << cfg.cache_size << "," << cfg.line_size << ","
                   << cfg.associativity << "," << cfg.num_sets << "," << cfg.policy_name() << ","
-                  << s.total_requests << "," << s.line_accesses << "," << s.split_accesses << ","
+                  << s.total_requests << "," << s.request_hits << "," << s.request_misses << ","
+                  << s.line_accesses << "," << s.split_accesses << ","
                   << s.read_hits << "," << s.write_hits << "," << s.read_misses << ","
-                  << s.write_misses << "," << s.hit_rate() << ","
+                  << s.write_misses << "," << s.line_hit_rate() << ","
                   << s.compulsory_misses << "," << s.conflict_misses << "," << s.capacity_misses << ","
                   << s.clean_evictions << "," << s.dirty_evictions << "," << s.flushed_dirty_lines << ","
                   << s.dram_bytes_read << "," << s.dram_bytes_written << "\n";
@@ -53,10 +56,12 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                   << "Config: " << cfg.cache_size << "B, " << cfg.line_size << "B line, "
                   << cfg.associativity << "-way (" << cfg.num_sets << " sets), " << cfg.policy_name() << "\n"
                   << "Requests: " << s.total_requests << " (line accesses: " << s.line_accesses
-                  << ", splits: " << s.split_accesses << ")\n"
-                  << "Hits: " << (s.read_hits + s.write_hits) << " (" << (s.hit_rate() * 100.0) << "%)"
+                  << ", splits: " << s.split_accesses << ", request hits: " << s.request_hits
+                  << ", request misses: " << s.request_misses << ")\n"
+                  << "Line hits: " << (s.read_hits + s.write_hits) << " ("
+                  << (s.line_hit_rate() * 100.0) << "%)"
                   << " [read=" << s.read_hits << ", write=" << s.write_hits << "]\n"
-                  << "Misses: " << (s.read_misses + s.write_misses)
+                  << "Line misses: " << (s.read_misses + s.write_misses)
                   << " [read=" << s.read_misses << ", write=" << s.write_misses << "]\n"
                   << "3C Breakdown: compulsory=" << s.compulsory_misses
                   << ", conflict=" << s.conflict_misses
