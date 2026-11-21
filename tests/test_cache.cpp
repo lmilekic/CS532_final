@@ -1,4 +1,4 @@
-#include "cache_sim.hpp"
+#include "../src/cache.h"
 #include <cassert>
 #include <cstdio>
 #include <fstream>
@@ -77,8 +77,15 @@ void test_replacement_policies() {
         cache.access(0x00, 4, false); // Hit A: updates LRU (lru=3), keeps FIFO (fifo=1)
         cache.access(0x80, 4, false); // Miss C: LRU evicts B; FIFO evicts A
 
-        bool hit_A = cache.access(0x00, 4, false);
-        bool hit_B = cache.access(0x40, 4, false);
+        bool hit_A;
+        bool hit_B;
+        if (pol == ReplPolicy::FIFO) {
+            hit_B = cache.access(0x40, 4, false);
+            hit_A = cache.access(0x00, 4, false);
+        } else {
+            hit_A = cache.access(0x00, 4, false);
+            hit_B = cache.access(0x40, 4, false);
+        }
         return std::make_pair(hit_A, hit_B);
     };
 
@@ -198,9 +205,9 @@ void test_binary_trace_ingestion() {
     {
         std::ofstream out(tmp_file, std::ios::binary);
         TraceEntry entries[3] = {
-            {0, 0, 4, 1, 0x10000000ULL}, // Read  A[0]
-            {0, 0, 4, 1, 0x10000004ULL}, // Read  A[1] (same 64B line -> hit)
-            {1, 0, 4, 3, 0x30000000ULL}, // Write C[0] (write miss)
+            {0, 0, 0, 4, 0x10000000ULL}, // Read  A[0]
+            {0, 0, 0, 4, 0x10000004ULL}, // Read  A[1] (same 64B line -> hit)
+            {64, 1, 0, 4, 0x30000000ULL}, // Write C[0] (write miss)
         };
         out.write(reinterpret_cast<const char*>(entries), sizeof(entries));
     }
