@@ -248,6 +248,300 @@ void test_binary_trace_ingestion() {
     ASSERT_EQ(cache.stats().compulsory_misses, 2ULL);
 }
 
+void test_direct_mapped_conflicts() {
+    CacheConfig cfg;
+    cfg.cache_size = 128;
+    cfg.line_size = 64;
+    cfg.associativity = 1;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    ASSERT_TRUE(!cache.access(0x00, 4, false)); // Miss A
+    ASSERT_TRUE(!cache.access(0x80, 4, false)); // Miss B, evicts A
+    ASSERT_TRUE(!cache.access(0x00, 4, false)); // Miss A again
+    ASSERT_TRUE(cache.access(0x00, 4, false));  // Hit A
+
+    ASSERT_EQ(cache.stats().read_misses, 3ULL);
+    ASSERT_EQ(cache.stats().read_hits, 1ULL);
+    ASSERT_EQ(cache.stats().conflict_misses, 1ULL);
+}
+
+void test_zero_size_access() {
+    CacheConfig cfg;
+    cfg.cache_size = 128;
+    cfg.line_size = 64;
+    cfg.associativity = 2;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    ASSERT_TRUE(!cache.access(0x00, 0, false));
+    ASSERT_TRUE(cache.access(0x00, 0, false));
+
+    ASSERT_EQ(cache.stats().total_requests, 2ULL);
+    ASSERT_EQ(cache.stats().line_accesses, 2ULL);
+    ASSERT_EQ(cache.stats().read_misses, 1ULL);
+    ASSERT_EQ(cache.stats().read_hits, 1ULL);
+}
+
+void test_cache_line_boundaries() {
+    CacheConfig cfg;
+    cfg.cache_size = 256;
+    cfg.line_size = 64;
+    cfg.associativity = 2;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    // Last byte of line 0
+    ASSERT_TRUE(!cache.access(63, 1, false));
+
+    // First byte of line 1
+    ASSERT_TRUE(!cache.access(64, 1, false));
+
+    // Access ending exactly at boundary
+    ASSERT_TRUE(cache.access(60, 4, false));
+
+    ASSERT_EQ(cache.stats().line_accesses, 3ULL);
+    ASSERT_EQ(cache.stats().read_hits, 1ULL);
+    ASSERT_EQ(cache.stats().read_misses, 2ULL);
+    ASSERT_EQ(cache.stats().split_accesses, 0ULL);
+}
+
+void test_multi_line_all_misses() {
+    CacheConfig cfg;
+    cfg.cache_size = 256;
+    cfg.line_size = 64;
+    cfg.associativity = 2;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    ASSERT_TRUE(!cache.access(0x3C, 8, false));
+
+    ASSERT_EQ(cache.stats().total_requests, 1ULL);
+    ASSERT_EQ(cache.stats().line_accesses, 2ULL);
+    ASSERT_EQ(cache.stats().split_accesses, 1ULL);
+    ASSERT_EQ(cache.stats().read_misses, 2ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_read, 128ULL);
+}
+
+void test_read_write_interactions() {
+    CacheConfig cfg;
+    cfg.cache_size = 128;
+    cfg.line_size = 64;
+    cfg.associativity = 2;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    // Read miss
+    ASSERT_TRUE(!cache.access(0x00, 4, false));
+
+    // Write hit
+    ASSERT_TRUE(cache.access(0x04, 4, true));
+
+    // Read hit
+    ASSERT_TRUE(cache.access(0x08, 4, false));
+
+    // Write hit
+    ASSERT_TRUE(cache.access(0x0C, 4, true));
+
+    ASSERT_EQ(cache.stats().read_misses, 1ULL);
+    ASSERT_EQ(cache.stats().write_misses, 0ULL);
+    ASSERT_EQ(cache.stats().read_hits, 1ULL);
+    ASSERT_EQ(cache.stats().write_hits, 2ULL);
+
+    // One dirty line should be written during flush
+    cache.flush();
+
+    ASSERT_EQ(cache.stats().flushed_dirty_lines, 1ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_written, 64ULL);
+}
+
+void test_clean_eviction() {
+    CacheConfig cfg;
+    cfg.cache_size = 64;
+    cfg.line_size = 64;
+    cfg.associativity = 1;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    cache.access(0x00, 4, false); // Clean line
+    cache.access(0x40, 4, false); // Evicts clean line
+
+    ASSERT_EQ(cache.stats().clean_evictions, 1ULL);
+    ASSERT_EQ(cache.stats().dirty_evictions, 0ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_written, 0ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_read, 128ULL);
+}
+
+void test_multiple_dirty_lines_flush() {
+    CacheConfig cfg;
+    cfg.cache_size = 256;
+    cfg.line_size = 64;
+    cfg.associativity = 4;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    cache.access(0x00, 4, true);
+    cache.access(0x40, 4, true);
+    cache.access(0x80, 4, true);
+
+    cache.flush();
+
+    ASSERT_EQ(cache.stats().flushed_dirty_lines, 3ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_written, 192ULL);
+
+    // Flushing again must not write anything additional
+    cache.flush();
+
+    ASSERT_EQ(cache.stats().flushed_dirty_lines, 3ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_written, 192ULL);
+}
+
+void test_fifo_repeated_hits() {
+    CacheConfig cfg;
+    cfg.cache_size = 128;
+    cfg.line_size = 64;
+    cfg.associativity = 2;
+    cfg.policy = ReplPolicy::FIFO;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    cache.access(0x00, 4, false); // A inserted
+    cache.access(0x40, 4, false); // B inserted
+
+    cache.access(0x00, 4, false); // Hit A
+    cache.access(0x00, 4, false); // Hit A again
+    cache.access(0x00, 4, false); // Hit A again
+
+    cache.access(0x80, 4, false); // Evicts A, not B
+
+    ASSERT_TRUE(cache.access(0x40, 4, false));
+    ASSERT_TRUE(!cache.access(0x00, 4, false));
+}
+
+void test_fully_associative_behavior() {
+    CacheConfig cfg;
+    cfg.cache_size = 256;
+    cfg.line_size = 64;
+    cfg.associativity = 4;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    cache.access(0x000, 4, false);
+    cache.access(0x040, 4, false);
+    cache.access(0x080, 4, false);
+    cache.access(0x0C0, 4, false);
+
+    // All four lines should coexist
+    ASSERT_TRUE(cache.access(0x000, 4, false));
+    ASSERT_TRUE(cache.access(0x040, 4, false));
+    ASSERT_TRUE(cache.access(0x080, 4, false));
+    ASSERT_TRUE(cache.access(0x0C0, 4, false));
+
+    ASSERT_EQ(cache.stats().read_misses, 4ULL);
+    ASSERT_EQ(cache.stats().read_hits, 4ULL);
+}
+
+void test_max_address() {
+    CacheConfig cfg;
+    cfg.cache_size = 128;
+    cfg.line_size = 64;
+    cfg.associativity = 2;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    uint64_t addr = UINT64_MAX;
+
+    ASSERT_TRUE(!cache.access(addr, 1, false));
+    ASSERT_TRUE(cache.access(addr, 1, false));
+
+    ASSERT_EQ(cache.stats().read_misses, 1ULL);
+    ASSERT_EQ(cache.stats().read_hits, 1ULL);
+}
+
+void test_large_access() {
+    CacheConfig cfg;
+    cfg.cache_size = 4096;
+    cfg.line_size = 64;
+    cfg.associativity = 4;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    cache.access(0, 256, false);
+
+    ASSERT_EQ(cache.stats().total_requests, 1ULL);
+    ASSERT_EQ(cache.stats().line_accesses, 4ULL);
+    ASSERT_EQ(cache.stats().read_misses, 4ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_read, 256ULL);
+}
+
+void test_statistics_invariants() {
+    CacheConfig cfg;
+    cfg.cache_size = 256;
+    cfg.line_size = 64;
+    cfg.associativity = 2;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    cache.access(0x00, 4, false);
+    cache.access(0x04, 4, true);
+    cache.access(0x40, 4, false);
+    cache.access(0x80, 4, true);
+    cache.access(0x00, 4, false);
+
+    const Stats& s = cache.stats();
+
+    ASSERT_EQ(
+        s.line_accesses,
+        s.read_hits + s.write_hits +
+        s.read_misses + s.write_misses
+    );
+
+    ASSERT_EQ(
+        s.read_misses + s.write_misses,
+        s.compulsory_misses +
+        s.conflict_misses +
+        s.capacity_misses
+    );
+}
+
+void test_random_reproducibility() {
+    CacheConfig cfg;
+    cfg.cache_size = 128;
+    cfg.line_size = 64;
+    cfg.associativity = 2;
+    cfg.policy = ReplPolicy::RANDOM;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache a(cfg);
+    Cache b(cfg);
+
+    uint64_t addresses[] = {
+        0x00, 0x40, 0x80, 0xC0,
+        0x100, 0x00, 0x40, 0x80
+    };
+
+    for (uint64_t addr : addresses) {
+        a.access(addr, 4, false);
+        b.access(addr, 4, false);
+    }
+
+    ASSERT_EQ(a.stats().read_hits, b.stats().read_hits);
+    ASSERT_EQ(a.stats().read_misses, b.stats().read_misses);
+    ASSERT_EQ(a.stats().clean_evictions, b.stats().clean_evictions);
+}
+
 int main() {
     test_config_and_decode();
     test_output_path_escaping();
@@ -256,7 +550,20 @@ int main() {
     test_line_crossing_splits();
     test_3c_classification();
     test_binary_trace_ingestion();
+    test_direct_mapped_conflicts();
+    test_zero_size_access();
+    test_cache_line_boundaries();
+    test_multi_line_all_misses();
+    test_read_write_interactions();
+    test_clean_eviction();
+    test_multiple_dirty_lines_flush();
+    test_fifo_repeated_hits();
+    test_fully_associative_behavior();
+    test_max_address();
+    test_large_access();
+    test_statistics_invariants();
+    test_random_reproducibility();
 
-    std::cout << "All 7 cache unit tests passed!\n";
+    std::cout << "All 20 cache unit tests passed!\n";
     return 0;
 }
