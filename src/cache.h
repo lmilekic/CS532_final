@@ -2,11 +2,13 @@
 #define CACHE_H
 
 #include <cstdint>
+#include <cstddef>
 #include <limits>
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <istream>
 #include <list>
 #include <random>
 #include <stdexcept>
@@ -61,7 +63,7 @@ constexpr uint32_t TENSOR_TAG_OUTPUT = 3;
 #pragma pack(push, 1)
 struct TraceEntry {
     uint64_t address;     // Bytes 0..7:   64-bit memory address
-    uint8_t  op;          // Byte  8:      0 = Read, 1 = Write
+    uint8_t  op;          // Byte  8:      0/R/r = read, 1/W/w = write
     uint8_t  core_id;     // Byte  9:      Core identifier
     uint16_t size;        // Bytes 10..11: Access size in bytes
     uint32_t tensor_tag;  // Bytes 12..15: Tensor ID (0, 1, 2...)
@@ -69,12 +71,42 @@ struct TraceEntry {
 #pragma pack(pop)
 static_assert(sizeof(TraceEntry) == 16, "TraceEntry must be exactly 16 bytes");
 
+inline uint64_t load_little_endian(const uint8_t* bytes, size_t width) {
+    if (width > sizeof(uint64_t)) {
+        throw std::invalid_argument("Little-endian integer width exceeds 64 bits.");
+    }
+    uint64_t value = 0;
+    for (size_t i = 0; i < width; ++i) {
+        value |= static_cast<uint64_t>(bytes[i]) << (i * 8);
+    }
+    return value;
+}
+
+inline TraceEntry decode_trace_entry(const uint8_t* bytes) {
+    return {
+        load_little_endian(bytes, 8),
+        bytes[8],
+        bytes[9],
+        static_cast<uint16_t>(load_little_endian(bytes + 10, 2)),
+        static_cast<uint32_t>(load_little_endian(bytes + 12, 4)),
+    };
+}
+
 // ---- Safe Bitmask Helper (avoids 1ULL << 64 UB) ----------------------------
 inline uint64_t make_mask(uint32_t bits) {
     if (bits == 0) return 0ULL;
     if (bits >= 64) return ~0ULL;
     return (1ULL << bits) - 1ULL;
 }
+
+namespace cache_detail {
+inline uint64_t checked_counter_add(uint64_t value, uint64_t increment) {
+    if (increment > std::numeric_limits<uint64_t>::max() - value) {
+        throw std::overflow_error("simulated counter overflow");
+    }
+    return value + increment;
+}
+} // namespace cache_detail
 
 // ---- Config + decode --------------------------------------------------------
 struct CacheConfig {
@@ -109,8 +141,7 @@ struct CacheConfig {
     static bool is_power_of_two(uint64_t x) { return x != 0 && (x & (x - 1)) == 0; }
 
     bool finalize() {
-        if (!is_power_of_two(cache_size) || !is_power_of_two(line_size) ||
-            associativity == 0 || !is_power_of_two(associativity)) {
+        if (!is_power_of_two(line_size) || associativity == 0) {
             return false;
         }
         if (hit_latency_cycles == 0 || dram_bandwidth_bytes_per_cycle == 0) return false;
@@ -149,7 +180,7 @@ struct CacheConfig {
 
 struct DecodedAddress { uint64_t tag, index, offset, block_addr; };
 
-DecodedAddress decode(uint64_t address, const CacheConfig& cfg) {
+inline DecodedAddress decode(uint64_t address, const CacheConfig& cfg) {
     DecodedAddress d;
     d.offset = address & make_mask(cfg.offset_bits);
     d.index = (address >> cfg.offset_bits) & make_mask(cfg.index_bits);
@@ -220,8 +251,11 @@ struct Stats {
 
     // Hit rate across individual cache-line accesses.
     double line_hit_rate() const {
-        uint64_t total = read_hits + write_hits + read_misses + write_misses;
-        return total == 0 ? 0.0 : static_cast<double>(read_hits + write_hits) / total;
+        const long double hits =
+            static_cast<long double>(read_hits) + static_cast<long double>(write_hits);
+        const long double total = hits +
+            static_cast<long double>(read_misses) + static_cast<long double>(write_misses);
+        return total == 0.0L ? 0.0 : static_cast<double>(hits / total);
     }
 
     // Kept as a source-compatible alias; this is also a line-based rate.
@@ -234,11 +268,16 @@ struct Stats {
     }
 
     double prefetch_coverage() const {
-        uint64_t demand_misses = read_misses + write_misses - bypass_misses;
-        uint64_t covered_or_missed = demand_misses + prefetches_useful;
-        return covered_or_missed == 0
+        const long double demand_misses =
+            static_cast<long double>(read_misses) +
+            static_cast<long double>(write_misses) -
+            static_cast<long double>(bypass_misses);
+        const long double covered_or_missed =
+            demand_misses + static_cast<long double>(prefetches_useful);
+        return covered_or_missed == 0.0L
             ? 0.0
-            : static_cast<double>(prefetches_useful) / covered_or_missed;
+            : static_cast<double>(
+                static_cast<long double>(prefetches_useful) / covered_or_missed);
     }
 
     double prefetch_timeliness_cycles() const {
@@ -263,32 +302,34 @@ struct CacheLine {
 // ---- One set ----------------------------------------------------------------
 class CacheSet {
 public:
+    static constexpr size_t INVALID_WAY = std::numeric_limits<size_t>::max();
+
     explicit CacheSet(uint32_t ways) : lines_(ways) {}
 
-    int find(uint64_t tag) const {
+    size_t find(uint64_t tag) const {
         return find(tag, 0, lines_.size());
     }
 
-    int find(uint64_t tag, size_t way_begin, size_t way_end) const {
+    size_t find(uint64_t tag, size_t way_begin, size_t way_end) const {
         for (size_t way = way_begin; way < way_end; ++way)
-            if (lines_[way].valid && lines_[way].tag == tag) return (int)way;
-        return -1;
+            if (lines_[way].valid && lines_[way].tag == tag) return way;
+        return INVALID_WAY;
     }
 
-    int pick_victim(ReplPolicy policy, std::mt19937_64& rng) const {
+    size_t pick_victim(ReplPolicy policy, std::mt19937_64& rng) const {
         return pick_victim(policy, rng, 0, lines_.size());
     }
 
-    int pick_victim(
+    size_t pick_victim(
         ReplPolicy policy,
         std::mt19937_64& rng,
         size_t way_begin,
         size_t way_end
     ) const {
         for (size_t way = way_begin; way < way_end; ++way)
-            if (!lines_[way].valid) return (int)way;
+            if (!lines_[way].valid) return way;
         if (policy == ReplPolicy::RANDOM) {
-            return static_cast<int>(way_begin + rng() % (way_end - way_begin));
+            return way_begin + static_cast<size_t>(rng() % (way_end - way_begin));
         }
 
         size_t victim = way_begin;
@@ -300,8 +341,8 @@ public:
         return static_cast<int>(victim);
     }
 
-    CacheLine& at(int way) { return lines_[way]; }
-    const CacheLine& at(int way) const { return lines_[way]; }
+    CacheLine& at(size_t way) { return lines_[way]; }
+    const CacheLine& at(size_t way) const { return lines_[way]; }
     size_t num_ways() const { return lines_.size(); }
 
 private:
@@ -324,22 +365,23 @@ public:
         uint32_t tensor_tag = 0,
         uint8_t core_id = 0
     ) {
-        if (size == 0) size = 1;
-        ++stats_.total_requests;
+        if (size == 0) {
+            throw std::invalid_argument("Memory access size must be greater than zero.");
+        }
+        if (static_cast<uint64_t>(size - 1) >
+            std::numeric_limits<uint64_t>::max() - address) {
+            throw std::overflow_error("Memory access exceeds the 64-bit address space.");
+        }
 
         uint64_t start_block = address >> cfg_.offset_bits;
-        uint64_t last_address = address;
-        if (static_cast<uint64_t>(size - 1) > std::numeric_limits<uint64_t>::max() - address) {
-            last_address = std::numeric_limits<uint64_t>::max();
-        } else {
-            last_address += static_cast<uint64_t>(size - 1);
-        }
+        uint64_t last_address = address + static_cast<uint64_t>(size - 1);
         uint64_t end_block = last_address >> cfg_.offset_bits;
 
         if (end_block > start_block) {
-            ++stats_.split_accesses;
+            checked_increment(stats_.split_accesses);
         }
 
+        checked_increment(stats_.total_requests);
         uint64_t remaining = last_address - address + 1;
         uint64_t line_offset = address & make_mask(cfg_.offset_bits);
         bool all_hit = true;
@@ -367,9 +409,9 @@ public:
             if (blk == end_block) break;
         }
         if (all_hit) {
-            ++stats_.request_hits;
+            checked_increment(stats_.request_hits);
         } else {
-            ++stats_.request_misses;
+            checked_increment(stats_.request_misses);
         }
         return all_hit;
     }
@@ -377,10 +419,11 @@ public:
     void flush() {
         for (auto& set : sets_) {
             for (size_t w = 0; w < set.num_ways(); ++w) {
-                CacheLine& ln = set.at((int)w);
+                CacheLine& ln = set.at(w);
                 if (ln.valid && ln.dirty) {
-                    ++stats_.flushed_dirty_lines;
-                    stats_.dram_bytes_written += cfg_.line_size;
+                    checked_increment(stats_.flushed_dirty_lines);
+                    stats_.dram_bytes_written = checked_add(
+                        stats_.dram_bytes_written, cfg_.line_size);
                     account_memory_stall(cfg_.line_size, cfg_.miss_penalty_cycles);
                     ln.dirty = false;
                 }
@@ -487,24 +530,25 @@ private:
         size_t way_begin = 0;
         size_t way_end = 0;
         way_range_for_tensor(tensor_tag, way_begin, way_end);
-        if (set.find(d.tag) >= 0) return;
+        if (set.find(d.tag, way_begin, way_end) != CacheSet::INVALID_WAY) return;
 
-        int victim = set.pick_victim(cfg_.policy, rng_, way_begin, way_end);
+        size_t victim = set.pick_victim(cfg_.policy, rng_, way_begin, way_end);
         CacheLine& line = set.at(victim);
         uint64_t transfer_bytes = cfg_.line_size;
         if (line.valid) {
             if (line.dirty) {
-                ++stats_.dirty_evictions;
-                stats_.dram_bytes_written += cfg_.line_size;
+                checked_increment(stats_.dirty_evictions);
+                stats_.dram_bytes_written = checked_add(
+                    stats_.dram_bytes_written, cfg_.line_size);
                 transfer_bytes = checked_add(transfer_bytes, cfg_.line_size);
             } else {
-                ++stats_.clean_evictions;
+                checked_increment(stats_.clean_evictions);
             }
         }
 
-        ++clock_;
-        ++stats_.prefetches_issued;
-        stats_.dram_bytes_read += cfg_.line_size;
+        checked_increment(clock_);
+        checked_increment(stats_.prefetches_issued);
+        stats_.dram_bytes_read = checked_add(stats_.dram_bytes_read, cfg_.line_size);
         const uint64_t transfer_end = reserve_dram_transfer(
             transfer_bytes, issue_cycle);
         line.ready_cycle = checked_add(transfer_end, cfg_.miss_penalty_cycles);
@@ -517,8 +561,8 @@ private:
     }
 
     bool access_single_line(uint64_t line_aligned_addr, bool is_write, uint32_t tensor_tag) {
-        ++clock_;
-        ++stats_.line_accesses;
+        checked_increment(clock_);
+        checked_increment(stats_.line_accesses);
         stats_.total_cycles = checked_add(stats_.total_cycles, cfg_.hit_latency_cycles);
 
         DecodedAddress d = decode(line_aligned_addr, cfg_);
@@ -530,17 +574,17 @@ private:
         bool hit_in_fa = shadow_fa_.access(d.block_addr);
         bool first_time_seen = seen_blocks_.insert(d.block_addr).second;
 
-        int way = set.find(d.tag);
+        size_t way = set.find(d.tag, way_begin, way_end);
 
         // ---- HIT ----
-        if (way >= 0) {
+        if (way != CacheSet::INVALID_WAY) {
             CacheLine& ln = set.at(way);
             ln.lru_counter = clock_;
             if (ln.prefetched) {
-                ++stats_.prefetches_useful;
+                checked_increment(stats_.prefetches_useful);
                 if (stats_.total_cycles < ln.ready_cycle) {
                     const uint64_t lateness = ln.ready_cycle - stats_.total_cycles;
-                    ++stats_.prefetch_late_uses;
+                    checked_increment(stats_.prefetch_late_uses);
                     stats_.prefetch_lateness_cycles = checked_add(
                         stats_.prefetch_lateness_cycles, lateness);
                     stats_.memory_stall_cycles = checked_add(
@@ -556,39 +600,41 @@ private:
             }
             if (is_write) {
                 ln.dirty = true;
-                ++stats_.write_hits;
+                checked_increment(stats_.write_hits);
             } else {
-                ++stats_.read_hits;
+                checked_increment(stats_.read_hits);
             }
             return true;
         }
 
         // ---- MISS ----
-        if (is_write) ++stats_.write_misses; else ++stats_.read_misses;
+        if (is_write) checked_increment(stats_.write_misses);
+        else checked_increment(stats_.read_misses);
 
         if (first_time_seen) {
-            ++stats_.compulsory_misses;
+            checked_increment(stats_.compulsory_misses);
         } else if (hit_in_fa) {
-            ++stats_.conflict_misses;
+            checked_increment(stats_.conflict_misses);
         } else {
-            ++stats_.capacity_misses;
+            checked_increment(stats_.capacity_misses);
         }
 
-        int victim = set.pick_victim(cfg_.policy, rng_, way_begin, way_end);
+        size_t victim = set.pick_victim(cfg_.policy, rng_, way_begin, way_end);
         CacheLine& ln = set.at(victim);
         uint64_t transfer_bytes = cfg_.line_size;
 
         if (ln.valid) {
             if (ln.dirty) {
-                ++stats_.dirty_evictions;
-                stats_.dram_bytes_written += cfg_.line_size;
+                checked_increment(stats_.dirty_evictions);
+                stats_.dram_bytes_written = checked_add(
+                    stats_.dram_bytes_written, cfg_.line_size);
                 transfer_bytes = checked_add(transfer_bytes, cfg_.line_size);
             } else {
-                ++stats_.clean_evictions;
+                checked_increment(stats_.clean_evictions);
             }
         }
 
-        stats_.dram_bytes_read += cfg_.line_size;
+        stats_.dram_bytes_read = checked_add(stats_.dram_bytes_read, cfg_.line_size);
         ln.tag = d.tag;
         ln.valid = true;
         ln.dirty = is_write;
@@ -601,27 +647,29 @@ private:
     }
 
     bool access_bypassed_line(bool is_write, uint64_t access_bytes) {
-        ++clock_;
-        ++stats_.line_accesses;
+        checked_increment(clock_);
+        checked_increment(stats_.line_accesses);
         stats_.total_cycles = checked_add(stats_.total_cycles, cfg_.hit_latency_cycles);
-        stats_.bypassed_bytes += access_bytes;
-        ++stats_.bypass_misses;
+        stats_.bypassed_bytes = checked_add(stats_.bypassed_bytes, access_bytes);
+        checked_increment(stats_.bypass_misses);
         if (is_write) {
-            ++stats_.write_misses;
-            stats_.dram_bytes_written += access_bytes;
+            checked_increment(stats_.write_misses);
+            stats_.dram_bytes_written = checked_add(
+                stats_.dram_bytes_written, access_bytes);
         } else {
-            ++stats_.read_misses;
-            stats_.dram_bytes_read += access_bytes;
+            checked_increment(stats_.read_misses);
+            stats_.dram_bytes_read = checked_add(stats_.dram_bytes_read, access_bytes);
         }
         account_memory_stall(access_bytes, cfg_.miss_penalty_cycles);
         return false;
     }
 
     static uint64_t checked_add(uint64_t value, uint64_t increment) {
-        if (increment > std::numeric_limits<uint64_t>::max() - value) {
-            throw std::overflow_error("simulated counter overflow");
-        }
-        return value + increment;
+        return cache_detail::checked_counter_add(value, increment);
+    }
+
+    static void checked_increment(uint64_t& value) {
+        value = checked_add(value, 1);
     }
 
     uint64_t reserve_dram_transfer(uint64_t bytes, uint64_t request_cycle) {
@@ -655,5 +703,80 @@ private:
     uint64_t dram_available_cycle_ = 0;
     Stats stats_;
 };
+
+inline bool parse_uint64_argument(const char* value, uint64_t& result) {
+    if (value == nullptr || *value == '\0') return false;
+    for (const char* digit = value; *digit != '\0'; ++digit) {
+        if (*digit < '0' || *digit > '9') return false;
+    }
+
+    try {
+        result = std::stoull(value);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+inline uint64_t process_trace(
+    std::istream& infile,
+    Cache& cache,
+    uint64_t dump_entries,
+    std::ostream& diagnostics = std::cerr
+) {
+    constexpr size_t CHUNK_SIZE = 65536;
+    std::vector<uint8_t> buffer(CHUNK_SIZE * sizeof(TraceEntry));
+    uint64_t entries_seen = 0;
+    const std::streamsize record_size = static_cast<std::streamsize>(sizeof(TraceEntry));
+    const std::streamsize chunk_size = static_cast<std::streamsize>(buffer.size());
+
+    while (true) {
+        infile.read(reinterpret_cast<char*>(buffer.data()), chunk_size);
+        const std::streamsize bytes_read = infile.gcount();
+
+        if (infile.bad()) {
+            throw std::runtime_error("I/O error while reading trace file.");
+        }
+        if (bytes_read % record_size != 0) {
+            throw std::runtime_error("Trace file contains a truncated record.");
+        }
+        if (bytes_read == 0) {
+            if (infile.eof()) break;
+            throw std::runtime_error("Trace file read failed.");
+        }
+
+        const size_t num_entries = static_cast<size_t>(bytes_read / record_size);
+        for (size_t i = 0; i < num_entries; ++i) {
+            const TraceEntry entry = decode_trace_entry(
+                buffer.data() + i * sizeof(TraceEntry));
+            bool is_write = false;
+            switch (entry.op) {
+                case 0:
+                case 'R':
+                case 'r':
+                    break;
+                case 1:
+                case 'W':
+                case 'w':
+                    is_write = true;
+                    break;
+                default:
+                    throw std::runtime_error("Trace file contains an unknown opcode.");
+            }
+
+            if (entries_seen < dump_entries) {
+                diagnostics << "[entry " << entries_seen << "] "
+                            << (is_write ? "W" : "R")
+                            << " addr=0x" << std::hex << entry.address << std::dec
+                            << " size=" << entry.size
+                            << " core=" << static_cast<int>(entry.core_id)
+                            << " tag=" << entry.tensor_tag << "\n";
+            }
+            ++entries_seen;
+            cache.access(entry.address, entry.size, is_write, entry.tensor_tag, entry.core_id);
+        }
+    }
+    return entries_seen;
+}
 
 #endif // CACHE_H

@@ -40,4 +40,23 @@ if(BUILD_TESTING)
 
     include(GoogleTest)
     gtest_discover_tests(test_cache)
+
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/empty_trace.bin" "")
+    add_test(NAME CacheCli.AcceptsNonPowerOfTwoAssociativity
+        COMMAND cache_sim --trace "${CMAKE_CURRENT_BINARY_DIR}/empty_trace.bin"
+            --size 192 --line 64 --assoc 3 --json)
+    add_test(NAME CacheCli.RejectsTrailingCacheSize
+        COMMAND cache_sim --size 2048abc)
+    add_test(NAME CacheCli.RejectsNegativeCacheSize
+        COMMAND cache_sim --size -1)
+    add_test(NAME CacheCli.RejectsNegativeDumpCount
+        COMMAND cache_sim --dump -1)
+    add_test(NAME CacheCli.RejectsZeroAssociativity
+        COMMAND cache_sim --assoc 0)
+    set_tests_properties(
+        CacheCli.RejectsTrailingCacheSize
+        CacheCli.RejectsNegativeCacheSize
+        CacheCli.RejectsNegativeDumpCount
+        CacheCli.RejectsZeroAssociativity
+        PROPERTIES WILL_FAIL TRUE)
 endif()

@@ -3,13 +3,49 @@
 #include <cstdio>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <initializer_list>
+#include <sstream>
 #include <string>
 #include <utility>
+
+namespace {
+
+std::string serialize_entries(std::initializer_list<TraceEntry> entries) {
+    std::string bytes;
+    for (const TraceEntry& entry : entries) {
+        const uint64_t fields[] = {
+            entry.address,
+            entry.op,
+            entry.core_id,
+            entry.size,
+            entry.tensor_tag,
+        };
+        const size_t widths[] = {8, 1, 1, 2, 4};
+        for (size_t field = 0; field < 5; ++field) {
+            for (size_t byte = 0; byte < widths[field]; ++byte) {
+                bytes.push_back(static_cast<char>(
+                    (fields[field] >> (byte * 8)) & 0xFF));
+            }
+        }
+    }
+    return bytes;
+}
+
+CacheConfig small_cache_config() {
+    CacheConfig cfg;
+    cfg.cache_size = 512;
+    cfg.line_size = 64;
+    cfg.associativity = 8;
+    EXPECT_TRUE(cfg.finalize());
+    return cfg;
+}
+
+} // namespace
 
 // 1. Config & Bitmask Edge Cases
 TEST(CacheTest, ConfigAndDecode) {
     CacheConfig bad1;
-    bad1.cache_size = 300; // Not power of two
+    bad1.cache_size = 600; // Not divisible by line size times associativity.
     ASSERT_TRUE(!bad1.finalize());
 
     CacheConfig bad2;
@@ -51,6 +87,29 @@ TEST(CacheTest, ConfigAndDecode) {
     ASSERT_EQ(make_mask(0), 0ULL);
     ASSERT_EQ(make_mask(64), ~0ULL);
     ASSERT_EQ(make_mask(6), 0x3FULL);
+}
+
+TEST(CacheTest, NonPowerOfTwoCapacityAndAssociativity) {
+    CacheConfig cfg;
+    cfg.cache_size = 1536;
+    cfg.line_size = 64;
+    cfg.associativity = 12;
+    ASSERT_TRUE(cfg.finalize());
+    ASSERT_EQ(cfg.num_sets, 2ULL);
+
+    ASSERT_EQ(decode(0, cfg).index, 0ULL);
+    ASSERT_EQ(decode(64, cfg).index, 1ULL);
+    ASSERT_EQ(decode(128, cfg).index, 0ULL);
+    ASSERT_EQ(decode(128, cfg).tag, 1ULL);
+
+    Cache cache(cfg);
+    ASSERT_FALSE(cache.access(0, 4, false));
+    ASSERT_FALSE(cache.access(64, 4, false));
+    ASSERT_FALSE(cache.access(128, 4, false));
+    ASSERT_EQ(cache.stats().line_accesses, 3ULL);
+
+    cfg.cache_size = 2304;
+    ASSERT_FALSE(cfg.finalize());
 }
 
 TEST(CacheTest, OutputPathEscaping) {
@@ -231,14 +290,14 @@ TEST(CacheTest, BinaryTraceIngestion) {
     ASSERT_EQ(sizeof(TraceEntry), 16ULL);
 
     const std::string tmp_file = "ut_temp_trace.bin";
+    const std::string bytes = serialize_entries({
+        {0x100000000ULL, 0, 0, 4, 1},
+        {0x100000004ULL, 0, 0, 4, 1},
+        {0x300000000ULL, 1, 0, 4, 3},
+    });
     {
         std::ofstream out(tmp_file, std::ios::binary);
-        TraceEntry entries[3] = {
-            {0x100000000ULL, 0, 0, 4, 1}, // Read  A[0]
-            {0x100000004ULL, 0, 0, 4, 1}, // Read  A[1] (same 64B line -> hit)
-            {0x300000000ULL, 1, 0, 4, 3}, // Write C[0] (write miss)
-        };
-        out.write(reinterpret_cast<const char*>(entries), sizeof(entries));
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     }
 
     CacheConfig cfg;
@@ -249,10 +308,8 @@ TEST(CacheTest, BinaryTraceIngestion) {
 
     Cache cache(cfg);
     std::ifstream in(tmp_file, std::ios::binary);
-    TraceEntry e;
-    while (in.read(reinterpret_cast<char*>(&e), sizeof(TraceEntry))) {
-        cache.access(e.address, e.size, e.op == 1);
-    }
+    std::ostringstream diagnostics;
+    ASSERT_EQ(process_trace(in, cache, 0, diagnostics), 3ULL);
     in.close();
     std::remove(tmp_file.c_str());
 
@@ -261,6 +318,81 @@ TEST(CacheTest, BinaryTraceIngestion) {
     ASSERT_EQ(cache.stats().read_misses, 1ULL);
     ASSERT_EQ(cache.stats().write_misses, 1ULL);
     ASSERT_EQ(cache.stats().compulsory_misses, 2ULL);
+}
+
+TEST(CacheTest, TraceEntryDecodesLittleEndianFields) {
+    const uint8_t bytes[16] = {
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01,
+        'W', 0x2A, 0x04, 0x03, 0x0C, 0x0B, 0x0A, 0x09,
+    };
+    const TraceEntry entry = decode_trace_entry(bytes);
+    EXPECT_EQ(entry.address, 0x0102030405060708ULL);
+    EXPECT_EQ(entry.op, static_cast<uint8_t>('W'));
+    EXPECT_EQ(entry.core_id, 0x2A);
+    EXPECT_EQ(entry.size, 0x0304);
+    EXPECT_EQ(entry.tensor_tag, 0x090A0B0CU);
+}
+
+TEST(CacheTest, TraceIngestionAcceptsEmptyAndExactRecords) {
+    CacheConfig cfg = small_cache_config();
+    Cache empty_cache(cfg);
+    std::istringstream empty("", std::ios::in | std::ios::binary);
+    std::ostringstream diagnostics;
+    ASSERT_EQ(process_trace(empty, empty_cache, 0, diagnostics), 0ULL);
+    ASSERT_EQ(empty_cache.stats().total_requests, 0ULL);
+
+    const std::string bytes = serialize_entries({
+        {0x100, 0, 0, 4, TENSOR_TAG_ACTIVATION},
+        {0x140, 'W', 0, 4, TENSOR_TAG_WEIGHT},
+    });
+    ASSERT_EQ(bytes.size(), 2 * sizeof(TraceEntry));
+    Cache cache(cfg);
+    std::istringstream exact_records(bytes, std::ios::in | std::ios::binary);
+    ASSERT_EQ(process_trace(exact_records, cache, 0, diagnostics), 2ULL);
+    ASSERT_EQ(cache.stats().read_misses, 1ULL);
+    ASSERT_EQ(cache.stats().write_misses, 1ULL);
+}
+
+TEST(CacheTest, TraceIngestionRejectsPartialRecords) {
+    CacheConfig cfg = small_cache_config();
+    for (size_t byte_count : {15U, 17U, 31U}) {
+        Cache cache(cfg);
+        std::istringstream partial(
+            std::string(byte_count, '\0'), std::ios::in | std::ios::binary);
+        std::ostringstream diagnostics;
+        EXPECT_THROW(process_trace(partial, cache, 0, diagnostics), std::runtime_error)
+            << "byte count: " << byte_count;
+    }
+}
+
+TEST(CacheTest, TraceIngestionRejectsUnknownOpcode) {
+    CacheConfig cfg = small_cache_config();
+    Cache cache(cfg);
+    const std::string bytes = serialize_entries({
+        {0x100, 0x7F, 0, 4, TENSOR_TAG_ACTIVATION},
+    });
+    std::istringstream input(bytes, std::ios::in | std::ios::binary);
+    std::ostringstream diagnostics;
+    EXPECT_THROW(process_trace(input, cache, 0, diagnostics), std::runtime_error);
+    EXPECT_EQ(cache.stats().total_requests, 0ULL);
+}
+
+TEST(CacheTest, TraceIngestionAcceptsAllSupportedOpcodes) {
+    CacheConfig cfg = small_cache_config();
+    Cache cache(cfg);
+    const std::string bytes = serialize_entries({
+        {0x000, 0, 0, 4, TENSOR_TAG_ACTIVATION},
+        {0x040, 'R', 0, 4, TENSOR_TAG_ACTIVATION},
+        {0x080, 'r', 0, 4, TENSOR_TAG_ACTIVATION},
+        {0x0C0, 1, 0, 4, TENSOR_TAG_WEIGHT},
+        {0x100, 'W', 0, 4, TENSOR_TAG_WEIGHT},
+        {0x140, 'w', 0, 4, TENSOR_TAG_WEIGHT},
+    });
+    std::istringstream input(bytes, std::ios::in | std::ios::binary);
+    std::ostringstream diagnostics;
+    ASSERT_EQ(process_trace(input, cache, 0, diagnostics), 6ULL);
+    ASSERT_EQ(cache.stats().read_misses, 3ULL);
+    ASSERT_EQ(cache.stats().write_misses, 3ULL);
 }
 
 TEST(CacheTest, DirectMappedConflicts) {
@@ -324,7 +456,7 @@ TEST(CacheTest, TensorBufferPartitions) {
     ASSERT_EQ(cache.stats().read_misses, 6ULL);
 }
 
-TEST(CacheTest, SplitBuffersSharedTagFindsExistingLine) {
+TEST(CacheTest, SplitBuffersIsolateSameAddressByTensor) {
     CacheConfig cfg;
     cfg.cache_size = 256;
     cfg.line_size = 64;
@@ -334,13 +466,37 @@ TEST(CacheTest, SplitBuffersSharedTagFindsExistingLine) {
     ASSERT_TRUE(cfg.finalize());
 
     Cache cache(cfg);
-    ASSERT_TRUE(!cache.access(0x000, 4, false, 0));
-    ASSERT_TRUE(cache.access(0x000, 4, false, TENSOR_TAG_WEIGHT));
+    ASSERT_TRUE(!cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x000, 4, false, TENSOR_TAG_WEIGHT));
     ASSERT_TRUE(cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(cache.access(0x000, 4, false, TENSOR_TAG_WEIGHT));
 
-    ASSERT_EQ(cache.stats().read_misses, 1ULL);
+    ASSERT_EQ(cache.stats().read_misses, 2ULL);
     ASSERT_EQ(cache.stats().read_hits, 2ULL);
     ASSERT_EQ(cache.stats().compulsory_misses, 1ULL);
+    ASSERT_EQ(cache.stats().conflict_misses, 1ULL);
+}
+
+TEST(CacheTest, SplitBufferPrefetchChecksItsOwnPartition) {
+    CacheConfig cfg;
+    cfg.cache_size = 256;
+    cfg.line_size = 64;
+    cfg.associativity = 4;
+    cfg.split_tensor_buffers = true;
+    cfg.weight_ways = 2;
+    cfg.stride_prefetch_enabled = true;
+    cfg.miss_penalty_cycles = 0;
+    cfg.dram_bandwidth_bytes_per_cycle = 64;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_TRUE(!cache.access(0x0C0, 4, false, TENSOR_TAG_WEIGHT));
+    ASSERT_TRUE(!cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
+    ASSERT_TRUE(cache.access(0x0C0, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_useful, 1ULL);
 }
 
 TEST(CacheTest, OutputStreamingBypass) {
@@ -372,6 +528,43 @@ TEST(CacheTest, OutputStreamingBypass) {
         cache.stats().read_misses + cache.stats().write_misses - cache.stats().bypass_misses,
         cache.stats().compulsory_misses + cache.stats().conflict_misses +
             cache.stats().capacity_misses);
+}
+
+TEST(CacheTest, ThreeCMissInvariantAcrossPoliciesAndPartitions) {
+    for (ReplPolicy policy : {ReplPolicy::LRU, ReplPolicy::FIFO, ReplPolicy::RANDOM}) {
+        for (bool split : {false, true}) {
+            CacheConfig cfg;
+            cfg.cache_size = 256;
+            cfg.line_size = 64;
+            cfg.associativity = 4;
+            cfg.policy = policy;
+            cfg.split_tensor_buffers = split;
+            cfg.weight_ways = 2;
+            cfg.bypass_output = true;
+            ASSERT_TRUE(cfg.finalize());
+
+            Cache cache(cfg);
+            cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION);
+            cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION);
+            cache.access(0x100, 4, false, TENSOR_TAG_ACTIVATION);
+            cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION);
+            cache.access(0x1000, 4, false, TENSOR_TAG_WEIGHT);
+            cache.access(0x1080, 4, false, TENSOR_TAG_WEIGHT);
+            cache.access(0x1100, 4, false, TENSOR_TAG_WEIGHT);
+            cache.access(0x1000, 4, false, TENSOR_TAG_WEIGHT);
+            cache.access(0x03E, 4, true, TENSOR_TAG_OUTPUT);
+
+            const Stats& stats = cache.stats();
+            EXPECT_EQ(
+                stats.read_misses + stats.write_misses - stats.bypass_misses,
+                stats.compulsory_misses + stats.conflict_misses +
+                    stats.capacity_misses)
+                << "policy=" << cfg.policy_name() << " split=" << split;
+            if (split) {
+                EXPECT_GT(stats.conflict_misses, 0ULL);
+            }
+        }
+    }
 }
 
 TEST(CacheTest, StridePrefetcherMetrics) {
@@ -413,6 +606,8 @@ TEST(CacheTest, StridePrefetcherMetrics) {
         cache.stats().read_misses + cache.stats().write_misses,
         cache.stats().compulsory_misses + cache.stats().conflict_misses +
             cache.stats().capacity_misses);
+    ASSERT_TRUE(cache.access(0x0C0, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_useful, 1ULL);
 }
 
 TEST(CacheTest, LatePrefetchStallsOnDemand) {
@@ -467,6 +662,43 @@ TEST(CacheTest, PrefetchOverlapsTriggeringMissLatency) {
     ASSERT_EQ(cache.stats().memory_stall_cycles, 33ULL);
     ASSERT_EQ(cache.stats().total_cycles, 37ULL);
     ASSERT_TRUE(std::abs(cache.stats().prefetch_timeliness_cycles()) < 0.0001);
+}
+
+TEST(CacheTest, StridePrefetchSupportsNegativeStride) {
+    CacheConfig cfg = small_cache_config();
+    cfg.miss_penalty_cycles = 0;
+    cfg.dram_bandwidth_bytes_per_cycle = 64;
+    cfg.stride_prefetch_enabled = true;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_TRUE(!cache.access(0x100, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x0C0, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
+    ASSERT_TRUE(cache.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_useful, 1ULL);
+}
+
+TEST(CacheTest, StridePrefetchStreamsAreKeyedByCoreAndTensor) {
+    CacheConfig cfg = small_cache_config();
+    cfg.miss_penalty_cycles = 0;
+    cfg.dram_bandwidth_bytes_per_cycle = 64;
+    cfg.stride_prefetch_enabled = true;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    cache.access(0 * 64, 4, false, TENSOR_TAG_ACTIVATION, 0);
+    cache.access(100 * 64, 4, false, TENSOR_TAG_ACTIVATION, 1);
+    cache.access(10 * 64, 4, false, TENSOR_TAG_ACTIVATION, 0);
+    cache.access(200 * 64, 4, false, TENSOR_TAG_WEIGHT, 0);
+    cache.access(101 * 64, 4, false, TENSOR_TAG_ACTIVATION, 1);
+    cache.access(20 * 64, 4, false, TENSOR_TAG_ACTIVATION, 0);
+    ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
+
+    cache.access(201 * 64, 4, false, TENSOR_TAG_WEIGHT, 0);
+    cache.access(202 * 64, 4, false, TENSOR_TAG_WEIGHT, 0);
+    ASSERT_EQ(cache.stats().prefetches_issued, 2ULL);
 }
 
 TEST(CacheTest, PrefetchReservesBandwidthForDemand) {
@@ -533,13 +765,29 @@ TEST(CacheTest, ZeroSizeAccess) {
 
     Cache cache(cfg);
 
-    ASSERT_TRUE(!cache.access(0x00, 0, false));
-    ASSERT_TRUE(cache.access(0x00, 0, false));
+    ASSERT_THROW(cache.access(0x00, 0, false), std::invalid_argument);
+    ASSERT_EQ(cache.stats().total_requests, 0ULL);
+}
 
-    ASSERT_EQ(cache.stats().total_requests, 2ULL);
-    ASSERT_EQ(cache.stats().line_accesses, 2ULL);
-    ASSERT_EQ(cache.stats().read_misses, 1ULL);
-    ASSERT_EQ(cache.stats().read_hits, 1ULL);
+TEST(CacheTest, StrictUnsignedCliNumberParsing) {
+    uint64_t value = 0;
+    EXPECT_FALSE(parse_uint64_argument("2048abc", value));
+    EXPECT_FALSE(parse_uint64_argument("-1", value));
+    EXPECT_FALSE(parse_uint64_argument("", value));
+    EXPECT_TRUE(parse_uint64_argument("2048", value));
+    EXPECT_EQ(value, 2048ULL);
+
+    CacheConfig invalid_assoc;
+    invalid_assoc.cache_size = 256;
+    invalid_assoc.line_size = 64;
+    invalid_assoc.associativity = 0;
+    EXPECT_FALSE(invalid_assoc.finalize());
+}
+
+TEST(CacheTest, CounterAddRejectsOverflow) {
+    const uint64_t max = std::numeric_limits<uint64_t>::max();
+    EXPECT_EQ(cache_detail::checked_counter_add(max, 0), max);
+    EXPECT_THROW(cache_detail::checked_counter_add(max, 1), std::overflow_error);
 }
 
 TEST(CacheTest, CacheLineBoundaries) {
@@ -723,6 +971,9 @@ TEST(CacheTest, MaxAddress) {
 
     ASSERT_EQ(cache.stats().read_misses, 1ULL);
     ASSERT_EQ(cache.stats().read_hits, 1ULL);
+    ASSERT_THROW(
+        cache.access(0xFFFFFFFFFFFFFFFEULL, 4, false), std::overflow_error);
+    ASSERT_EQ(cache.stats().total_requests, 2ULL);
 }
 
 TEST(CacheTest, LargeAccess) {
