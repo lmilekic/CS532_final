@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <initializer_list>
 #include <sstream>
+#include <streambuf>
 #include <string>
 #include <utility>
 
@@ -40,7 +41,20 @@ CacheConfig small_cache_config() {
     return cfg;
 }
 
+class FailingReadBuffer : public std::streambuf {
+protected:
+    std::streamsize xsgetn(char*, std::streamsize) override {
+        throw std::ios_base::failure("synthetic trace read failure");
+    }
+};
+
 } // namespace
+
+struct CacheTestAccess {
+    static void set_counter(Cache& cache, uint64_t Stats::*counter, uint64_t value) {
+        cache.stats_.*counter = value;
+    }
+};
 
 // 1. Config & Bitmask Edge Cases
 TEST(CacheTest, ConfigAndDecode) {
@@ -110,6 +124,25 @@ TEST(CacheTest, NonPowerOfTwoCapacityAndAssociativity) {
 
     cfg.cache_size = 2304;
     ASSERT_FALSE(cfg.finalize());
+}
+
+TEST(CacheTest, NonPowerOfTwoAssociativityReplacement) {
+    CacheConfig cfg;
+    cfg.cache_size = 64 * 12;
+    cfg.line_size = 64;
+    cfg.associativity = 12;
+    cfg.policy = ReplPolicy::LRU;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    for (uint64_t block = 0; block < 12; ++block) {
+        ASSERT_FALSE(cache.access(block * 64, 4, false));
+    }
+    ASSERT_TRUE(cache.access(0, 4, false));
+    ASSERT_FALSE(cache.access(12 * 64, 4, false));
+    ASSERT_TRUE(cache.access(0, 4, false));
+    ASSERT_FALSE(cache.access(64, 4, false));
+    ASSERT_EQ(cache.stats().clean_evictions, 2ULL);
 }
 
 TEST(CacheTest, OutputPathEscaping) {
@@ -377,6 +410,65 @@ TEST(CacheTest, TraceIngestionRejectsUnknownOpcode) {
     EXPECT_EQ(cache.stats().total_requests, 0ULL);
 }
 
+TEST(CacheTest, TraceIngestionRejectsInvalidAccessWithoutUpdatingStats) {
+    CacheConfig cfg = small_cache_config();
+    const std::string zero_size = serialize_entries({
+        {0x100, 0, 0, 0, TENSOR_TAG_ACTIVATION},
+    });
+    const std::string overflowing_address = serialize_entries({
+        {0xFFFFFFFFFFFFFFFEULL, 0, 0, 4, TENSOR_TAG_ACTIVATION},
+    });
+
+    for (const std::string* bytes : {&zero_size, &overflowing_address}) {
+        Cache cache(cfg);
+        std::istringstream input(*bytes, std::ios::in | std::ios::binary);
+        std::ostringstream diagnostics;
+        if (bytes == &zero_size) {
+            EXPECT_THROW(
+                process_trace(input, cache, 0, diagnostics), std::invalid_argument);
+        } else {
+            EXPECT_THROW(
+                process_trace(input, cache, 0, diagnostics), std::overflow_error);
+        }
+        EXPECT_EQ(cache.stats().total_requests, 0ULL);
+        EXPECT_EQ(cache.stats().line_accesses, 0ULL);
+        EXPECT_EQ(cache.stats().read_misses, 0ULL);
+        EXPECT_EQ(cache.stats().dram_bytes_read, 0ULL);
+    }
+}
+
+TEST(CacheTest, TraceIngestionReportsReadFailure) {
+    CacheConfig cfg = small_cache_config();
+    Cache cache(cfg);
+    FailingReadBuffer buffer;
+    std::istream input(&buffer);
+    std::ostringstream diagnostics;
+    EXPECT_THROW(process_trace(input, cache, 0, diagnostics), std::runtime_error);
+    EXPECT_TRUE(input.bad());
+    EXPECT_EQ(cache.stats().total_requests, 0ULL);
+}
+
+TEST(CacheTest, TraceIngestionUnknownTensorTagUsesSharedFallback) {
+    CacheConfig cfg;
+    cfg.cache_size = 256;
+    cfg.line_size = 64;
+    cfg.associativity = 4;
+    cfg.split_tensor_buffers = true;
+    cfg.weight_ways = 2;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    const std::string bytes = serialize_entries({
+        {0x100, 0, 0, 4, TENSOR_TAG_ACTIVATION},
+        {0x100, 0, 0, 4, 99},
+    });
+    std::istringstream input(bytes, std::ios::in | std::ios::binary);
+    std::ostringstream diagnostics;
+    ASSERT_EQ(process_trace(input, cache, 0, diagnostics), 2ULL);
+    EXPECT_EQ(cache.stats().read_misses, 1ULL);
+    EXPECT_EQ(cache.stats().read_hits, 1ULL);
+}
+
 TEST(CacheTest, TraceIngestionAcceptsAllSupportedOpcodes) {
     CacheConfig cfg = small_cache_config();
     Cache cache(cfg);
@@ -477,7 +569,56 @@ TEST(CacheTest, SplitBuffersIsolateSameAddressByTensor) {
     ASSERT_EQ(cache.stats().conflict_misses, 1ULL);
 }
 
-TEST(CacheTest, SplitBufferPrefetchChecksItsOwnPartition) {
+TEST(CacheTest, SplitBuffersIsolateSameAddressWeightThenActivation) {
+    CacheConfig cfg;
+    cfg.cache_size = 256;
+    cfg.line_size = 64;
+    cfg.associativity = 4;
+    cfg.split_tensor_buffers = true;
+    cfg.weight_ways = 2;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_FALSE(cache.access(0x000, 4, false, TENSOR_TAG_WEIGHT));
+    ASSERT_FALSE(cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(cache.access(0x000, 4, false, TENSOR_TAG_WEIGHT));
+    ASSERT_TRUE(cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().read_misses, 2ULL);
+    ASSERT_EQ(cache.stats().read_hits, 2ULL);
+}
+
+TEST(CacheTest, PartitionReplacementIsolation) {
+    for (ReplPolicy policy : {ReplPolicy::LRU, ReplPolicy::FIFO, ReplPolicy::RANDOM}) {
+        CacheConfig cfg;
+        cfg.cache_size = 256;
+        cfg.line_size = 64;
+        cfg.associativity = 4;
+        cfg.policy = policy;
+        cfg.split_tensor_buffers = true;
+        cfg.weight_ways = 2;
+        ASSERT_TRUE(cfg.finalize());
+
+        Cache activation_overflow(cfg);
+        ASSERT_FALSE(activation_overflow.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+        ASSERT_FALSE(activation_overflow.access(0x1000, 4, false, TENSOR_TAG_WEIGHT));
+        ASSERT_FALSE(activation_overflow.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+        ASSERT_FALSE(activation_overflow.access(0x1040, 4, false, TENSOR_TAG_WEIGHT));
+        ASSERT_FALSE(activation_overflow.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
+        ASSERT_TRUE(activation_overflow.access(0x1000, 4, false, TENSOR_TAG_WEIGHT));
+        ASSERT_TRUE(activation_overflow.access(0x1040, 4, false, TENSOR_TAG_WEIGHT));
+
+        Cache weight_overflow(cfg);
+        ASSERT_FALSE(weight_overflow.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+        ASSERT_FALSE(weight_overflow.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+        ASSERT_FALSE(weight_overflow.access(0x1000, 4, false, TENSOR_TAG_WEIGHT));
+        ASSERT_FALSE(weight_overflow.access(0x1040, 4, false, TENSOR_TAG_WEIGHT));
+        ASSERT_FALSE(weight_overflow.access(0x1080, 4, false, TENSOR_TAG_WEIGHT));
+        ASSERT_TRUE(weight_overflow.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+        ASSERT_TRUE(weight_overflow.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+    }
+}
+
+TEST(CacheTest, PrefetchPartitionReplacementIsolation) {
     CacheConfig cfg;
     cfg.cache_size = 256;
     cfg.line_size = 64;
@@ -491,12 +632,32 @@ TEST(CacheTest, SplitBufferPrefetchChecksItsOwnPartition) {
 
     Cache cache(cfg);
     ASSERT_TRUE(!cache.access(0x0C0, 4, false, TENSOR_TAG_WEIGHT));
+    ASSERT_TRUE(!cache.access(0x140, 4, false, TENSOR_TAG_WEIGHT));
     ASSERT_TRUE(!cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
     ASSERT_TRUE(!cache.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
     ASSERT_TRUE(!cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
     ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
     ASSERT_TRUE(cache.access(0x0C0, 4, false, TENSOR_TAG_ACTIVATION));
     ASSERT_EQ(cache.stats().prefetches_useful, 1ULL);
+    ASSERT_TRUE(cache.access(0x0C0, 4, false, TENSOR_TAG_WEIGHT));
+    ASSERT_TRUE(cache.access(0x140, 4, false, TENSOR_TAG_WEIGHT));
+}
+
+TEST(CacheTest, PrefetchSkipsTargetAlreadyInSamePartition) {
+    CacheConfig cfg = small_cache_config();
+    cfg.miss_penalty_cycles = 0;
+    cfg.dram_bandwidth_bytes_per_cycle = 64;
+    cfg.stride_prefetch_enabled = true;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_FALSE(cache.access(0x0C0, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_FALSE(cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_FALSE(cache.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_FALSE(cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
+    EXPECT_EQ(cache.stats().prefetches_issued, 0ULL);
+    EXPECT_TRUE(cache.access(0x0C0, 4, false, TENSOR_TAG_ACTIVATION));
+    EXPECT_EQ(cache.stats().prefetches_useful, 0ULL);
 }
 
 TEST(CacheTest, OutputStreamingBypass) {
@@ -680,6 +841,41 @@ TEST(CacheTest, StridePrefetchSupportsNegativeStride) {
     ASSERT_EQ(cache.stats().prefetches_useful, 1ULL);
 }
 
+TEST(CacheTest, StrideChangeResetsPrediction) {
+    CacheConfig cfg = small_cache_config();
+    cfg.miss_penalty_cycles = 0;
+    cfg.dram_bandwidth_bytes_per_cycle = 64;
+    cfg.stride_prefetch_enabled = true;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_FALSE(cache.access(0 * 64, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_FALSE(cache.access(1 * 64, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_FALSE(cache.access(2 * 64, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
+
+    ASSERT_FALSE(cache.access(4 * 64, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
+    ASSERT_FALSE(cache.access(6 * 64, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_issued, 2ULL);
+}
+
+TEST(CacheTest, PrefetchTargetOverflowIsIgnored) {
+    CacheConfig cfg = small_cache_config();
+    cfg.stride_prefetch_enabled = true;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    const uint64_t max_block = std::numeric_limits<uint64_t>::max() >> cfg.offset_bits;
+    ASSERT_FALSE(cache.access((max_block - 2) << cfg.offset_bits, 1, false,
+                              TENSOR_TAG_ACTIVATION));
+    ASSERT_FALSE(cache.access((max_block - 1) << cfg.offset_bits, 1, false,
+                              TENSOR_TAG_ACTIVATION));
+    ASSERT_FALSE(cache.access(max_block << cfg.offset_bits, 1, false,
+                              TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_issued, 0ULL);
+}
+
 TEST(CacheTest, StridePrefetchStreamsAreKeyedByCoreAndTensor) {
     CacheConfig cfg = small_cache_config();
     cfg.miss_penalty_cycles = 0;
@@ -788,6 +984,48 @@ TEST(CacheTest, CounterAddRejectsOverflow) {
     const uint64_t max = std::numeric_limits<uint64_t>::max();
     EXPECT_EQ(cache_detail::checked_counter_add(max, 0), max);
     EXPECT_THROW(cache_detail::checked_counter_add(max, 1), std::overflow_error);
+}
+
+TEST(CacheTest, StatsCounterOverflowProtection) {
+    CacheConfig cfg = small_cache_config();
+    Cache cache(cfg);
+    const uint64_t max = std::numeric_limits<uint64_t>::max();
+    CacheTestAccess::set_counter(cache, &Stats::read_misses, max);
+
+    EXPECT_THROW(cache.access(0, 4, false), std::overflow_error);
+    EXPECT_EQ(cache.stats().read_misses, max);
+}
+
+TEST(CacheTest, DramByteCounterOverflowProtection) {
+    CacheConfig cfg = small_cache_config();
+    Cache read_cache(cfg);
+    const uint64_t max = std::numeric_limits<uint64_t>::max();
+    CacheTestAccess::set_counter(read_cache, &Stats::dram_bytes_read, max - 63);
+    EXPECT_THROW(read_cache.access(0, 4, false), std::overflow_error);
+    EXPECT_EQ(read_cache.stats().dram_bytes_read, max - 63);
+
+    cfg.bypass_output = true;
+    ASSERT_TRUE(cfg.finalize());
+    Cache write_cache(cfg);
+    CacheTestAccess::set_counter(write_cache, &Stats::dram_bytes_written, max);
+    EXPECT_THROW(
+        write_cache.access(0, 1, true, TENSOR_TAG_OUTPUT), std::overflow_error);
+    EXPECT_EQ(write_cache.stats().dram_bytes_written, max);
+}
+
+TEST(CacheTest, CycleCounterOverflowProtection) {
+    CacheConfig cfg = small_cache_config();
+    const uint64_t max = std::numeric_limits<uint64_t>::max();
+
+    Cache total_cycles_cache(cfg);
+    CacheTestAccess::set_counter(total_cycles_cache, &Stats::total_cycles, max);
+    EXPECT_THROW(total_cycles_cache.access(0, 4, false), std::overflow_error);
+    EXPECT_EQ(total_cycles_cache.stats().total_cycles, max);
+
+    Cache stall_cycles_cache(cfg);
+    CacheTestAccess::set_counter(stall_cycles_cache, &Stats::memory_stall_cycles, max);
+    EXPECT_THROW(stall_cycles_cache.access(0, 4, false), std::overflow_error);
+    EXPECT_EQ(stall_cycles_cache.stats().memory_stall_cycles, max);
 }
 
 TEST(CacheTest, CacheLineBoundaries) {
@@ -974,6 +1212,18 @@ TEST(CacheTest, MaxAddress) {
     ASSERT_THROW(
         cache.access(0xFFFFFFFFFFFFFFFEULL, 4, false), std::overflow_error);
     ASSERT_EQ(cache.stats().total_requests, 2ULL);
+}
+
+TEST(CacheTest, AddressOverflowDoesNotUpdateAccessStats) {
+    CacheConfig cfg = small_cache_config();
+    Cache cache(cfg);
+    EXPECT_THROW(
+        cache.access(0xFFFFFFFFFFFFFFFEULL, 4, false), std::overflow_error);
+    EXPECT_EQ(cache.stats().total_requests, 0ULL);
+    EXPECT_EQ(cache.stats().split_accesses, 0ULL);
+    EXPECT_EQ(cache.stats().line_accesses, 0ULL);
+    EXPECT_EQ(cache.stats().read_misses, 0ULL);
+    EXPECT_EQ(cache.stats().dram_bytes_read, 0ULL);
 }
 
 TEST(CacheTest, LargeAccess) {

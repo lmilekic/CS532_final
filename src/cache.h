@@ -434,6 +434,8 @@ public:
     const Stats& stats() const { return stats_; }
 
 private:
+    friend struct CacheTestAccess;
+
     struct StrideState {
         uint64_t previous_block = 0;
         int64_t stride = 0;
@@ -772,7 +774,7 @@ inline uint64_t process_trace(
                             << " core=" << static_cast<int>(entry.core_id)
                             << " tag=" << entry.tensor_tag << "\n";
             }
-            ++entries_seen;
+            entries_seen = cache_detail::checked_counter_add(entries_seen, 1);
             cache.access(entry.address, entry.size, is_write, entry.tensor_tag, entry.core_id);
         }
     }

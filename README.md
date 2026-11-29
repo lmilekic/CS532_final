@@ -8,7 +8,8 @@ Memory behavior of ML kernels: how GEMM loop order, data layout, precision and t
 ## Prerequisites
 
 - **CMake 3.20+ and a C++17 compiler** for building the simulator and running C++ tests. CMake fetches GoogleTest from GitHub during the first configure/build, so that step needs network access.
-- **`make` and Bash** for the convenience commands and full pipeline. On macOS, run `xcode-select --install`. On Debian/Ubuntu, run `sudo apt install build-essential cmake`.
+- **GNU make and Bash** for the convenience commands and full pipeline. On macOS, run `xcode-select --install`; on Debian/Ubuntu/WSL, install `build-essential` and CMake (for example, `sudo apt install build-essential cmake`).
+- **Windows:** use an MSYS2 UCRT64 terminal with CMake, GCC, GNU make, Bash, and Python 3.11+ installed; if `make` is unavailable, use `mingw32-make`.
 - **Python 3.11 or newer**, or [uv](https://docs.astral.sh/uv/) (recommended). uv downloads Python 3.11 for you. On macOS, the built-in `python3` is usually 3.9, which is too old.
 
 ## Setup (one time)
@@ -19,7 +20,7 @@ cd CS532_final
 make setup
 ```
 
-`make setup` creates a `.venv/` virtual environment and installs `requirements.txt`. It uses uv if installed; otherwise it looks for Python 3.11+ on your PATH. To choose an interpreter explicitly, run `PYTHON=python3.12 make setup`.
+`make setup` creates a `.venv/` virtual environment and installs `requirements.txt`. It uses uv if installed; otherwise it looks for Python 3.11+ on your PATH (or the Windows `py -3` launcher). To choose an interpreter explicitly, run `PYTHON=python3.12 make setup`.
 
 The C++ build and tests can also be run directly with CMake, including on Windows:
 
@@ -29,13 +30,15 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-The full pipeline and Python setup scripts use Bash and `.venv/bin/python`, so those convenience scripts currently target macOS/Linux.
+The Makefile pipeline also supports Windows when run from an MSYS2 MinGW terminal (such as UCRT64). It uses a separate `build/msys2-<environment>/` directory and handles the Windows `.venv/Scripts/python.exe` and simulator executable layouts. Linux, macOS, and WSL use CMake's default generator unless `CMAKE_GENERATOR` is set explicitly.
 
 ## Run the full pipeline
 
 ```sh
 make pipeline
 ```
+
+In MSYS2 UCRT64, use `mingw32-make pipeline` if `make` is not installed (`mingw32-make setup` for the one-time setup).
 
 This takes well under a minute and:
 
@@ -64,9 +67,9 @@ Why such small caches? The default matrices are 32×32, so all three together ar
 | `make pipeline` | Full end-to-end run: traces → simulator → `output/results.csv` |
 | `make traces` | Run only `trace_gen.py` (Stage 1) |
 | `make notebook` | Execute the notebook end to end; executed copy saved to `output/` |
-| `make` | Build the simulator to `build/cache_sim` |
+| `make` | Build the simulator (to `build/msys2-<environment>/` in MSYS2) |
 | `make test` | Build and run the C++ unit tests |
-| `make clean` | Delete `build/` |
+| `make clean` | Delete the active Makefile build directory |
 
 ## Working with the pieces individually
 

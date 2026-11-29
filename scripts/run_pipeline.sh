@@ -43,15 +43,21 @@ cd "$(dirname "$0")/.."
 
 TRACE_DIR="output/traces"
 RESULTS="${RESULTS_FILE:-output/results.csv}"
-VENV_PYTHON=".venv/bin/python"
+if [[ -x .venv/bin/python ]]; then
+    VENV_PYTHON=".venv/bin/python"
+elif [[ -x .venv/Scripts/python.exe ]]; then
+    VENV_PYTHON=".venv/Scripts/python.exe"
+else
+    VENV_PYTHON=""
+fi
 CACHE_SIZES="${CACHE_SIZES:-512 1024 2048 4096}"
 SIM_ARGS="${SIM_ARGS:-}"
 TRACE_ARGS="${TRACE_ARGS:-}"
 
 if (( run_traces )); then
     echo "==> Stage 1: generating traces"
-    if [[ ! -x "$VENV_PYTHON" ]]; then
-        echo "Error: $VENV_PYTHON not found. Run 'make setup' first (see README)." >&2
+    if [[ -z "$VENV_PYTHON" ]]; then
+        echo "Error: .venv Python not found. Run 'make setup' first (see README)." >&2
         exit 1
     fi
     # Clear old traces so stale files from a previous configuration aren't simulated.
@@ -73,7 +79,17 @@ fi
 (( run_sim )) || { echo "==> Done: ${#traces[@]} traces written to $TRACE_DIR"; exit 0; }
 
 echo "==> Stage 2: building and testing the cache simulator"
-make --no-print-directory all test
+if [[ -n "${MAKE:-}" ]]; then
+    make_command="$MAKE"
+elif command -v make >/dev/null 2>&1; then
+    make_command=make
+elif command -v mingw32-make >/dev/null 2>&1; then
+    make_command=mingw32-make
+else
+    echo "Error: GNU make was not found. Install make or mingw32-make." >&2
+    exit 1
+fi
+"$make_command" --no-print-directory all test
 
 echo "==> Simulating ${#traces[@]} traces x cache sizes [$CACHE_SIZES]"
 # Write to a temp file and only replace results.csv if every run succeeds.
@@ -81,12 +97,17 @@ tmp="$RESULTS.tmp"
 trap 'rm -f "$tmp"' EXIT
 header=1
 : > "$tmp"
+BUILD_DIR="${BUILD:-build}"
+SIMULATOR="${BUILD_DIR}/cache_sim"
+if [[ -x "${SIMULATOR}.exe" ]]; then
+    SIMULATOR="${SIMULATOR}.exe"
+fi
 for size in $CACHE_SIZES; do
     for trace in "${traces[@]}"; do
         flags=(--trace "$trace" --size "$size" --csv)
         (( header )) || flags+=(--no-header)
         # shellcheck disable=SC2086
-        build/cache_sim "${flags[@]}" $SIM_ARGS >> "$tmp"
+        "$SIMULATOR" "${flags[@]}" $SIM_ARGS >> "$tmp"
         header=0
     done
 done

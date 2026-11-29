@@ -45,6 +45,11 @@ if(BUILD_TESTING)
     add_test(NAME CacheCli.AcceptsNonPowerOfTwoAssociativity
         COMMAND cache_sim --trace "${CMAKE_CURRENT_BINARY_DIR}/empty_trace.bin"
             --size 192 --line 64 --assoc 3 --json)
+    add_test(NAME CacheCli.OutputIntegration
+        COMMAND ${CMAKE_COMMAND}
+            "-DCACHE_SIM=$<TARGET_FILE:cache_sim>"
+            "-DTEST_OUTPUT_DIR=${CMAKE_CURRENT_BINARY_DIR}"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/verify_cli_output.cmake")
     add_test(NAME CacheCli.RejectsTrailingCacheSize
         COMMAND cache_sim --size 2048abc)
     add_test(NAME CacheCli.RejectsNegativeCacheSize
@@ -53,10 +58,14 @@ if(BUILD_TESTING)
         COMMAND cache_sim --dump -1)
     add_test(NAME CacheCli.RejectsZeroAssociativity
         COMMAND cache_sim --assoc 0)
+    add_test(NAME CacheCli.RejectsInvalidWeightPartition
+        COMMAND cache_sim --trace "${CMAKE_CURRENT_BINARY_DIR}/empty_trace.bin"
+            --size 256 --line 64 --assoc 4 --weight-ways 4)
     set_tests_properties(
         CacheCli.RejectsTrailingCacheSize
         CacheCli.RejectsNegativeCacheSize
         CacheCli.RejectsNegativeDumpCount
         CacheCli.RejectsZeroAssociativity
+        CacheCli.RejectsInvalidWeightPartition
         PROPERTIES WILL_FAIL TRUE)
 endif()
