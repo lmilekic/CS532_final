@@ -66,3 +66,23 @@ def test_compare_and_report_dirs(tmp_path):
     assert abs(base["hit_rate_delta"] - 0.05) < 1e-9
     assert set(cmp["status"]) == {"both", "new"}
     assert "Change vs previous report" in (dirs[1] / "summary.md").read_text()
+
+
+def test_unrecognised_trace(tmp_path):
+    rows = [_row("gemm_32_ijk_row_major_fp32.bin", 1024, 75, 25, compulsory=5),
+            _row("gemm_32_tiled_tile16.bin", 1024, 80, 20, compulsory=5),
+            _row("custom.bin", 1024, 50, 50, compulsory=5)]
+    results = tmp_path / "results.csv"
+    reports = tmp_path / "reports"
+    pd.DataFrame(rows).to_csv(results, index=False)
+
+    df = report.add_metrics(pd.DataFrame(rows), hit_latency=1, miss_penalty=100)
+    assert df["label"].tolist() == ["ijk row_major fp32", "tiled T=16", "custom.bin"]
+    assert list(report.group_rows(df, "Tiling")["variant"]) == ["untiled (ijk)", "tile 16"]
+
+    # The second run compares against a report that contains the unrecognised trace.
+    report.main(["--results", str(results), "--reports-dir", str(reports), "--label", "a"])
+    report.main(["--results", str(results), "--reports-dir", str(reports), "--label", "b"])
+    cmp = pd.read_csv(reports / "latest" / "comparison.csv")
+    assert set(cmp["status"]) == {"both"}
+    assert "custom.bin" not in set(cmp["label"])

@@ -65,10 +65,10 @@ def parse_trace(path):
 
 def short_name(row):
     """Compact label for tables and chart axes, e.g. 'ijk row_major fp32' or 'tiled T=16'."""
-    if row["order"] is None:
+    if pd.isna(row["order"]):
         return row["trace_name"]
     if row["order"] == "tiled":
-        return f"tiled T={row['tile']}"
+        return f"tiled T={int(row['tile'])}"
     return f"{row['order']} {row['layout']} {row['precision']}"
 
 
@@ -95,7 +95,7 @@ GROUPS = {
         "variants": None,  # untiled first, then tile sizes ascending
         "member": lambda r: (r["order"] == "ijk" and r["layout"] == "row_major"
                              and r["precision"] == "fp32") or r["order"] == "tiled",
-        "variant": lambda r: f"tile {r['tile']}" if r["order"] == "tiled" else "untiled (ijk)",
+        "variant": lambda r: f"tile {int(r['tile'])}" if r["order"] == "tiled" else "untiled (ijk)",
     },
 }
 
@@ -107,7 +107,7 @@ def group_rows(df, group):
     if sub.empty:
         return sub
     sub["variant"] = sub.apply(spec["variant"], axis=1)
-    order = spec["variants"] or (["untiled (ijk)"] + [f"tile {t}" for t in sorted(sub["tile"].unique()) if t])
+    order = spec["variants"] or (["untiled (ijk)"] + [f"tile {int(t)}" for t in sorted(sub["tile"].unique()) if t])
     sub["variant"] = pd.Categorical(sub["variant"], categories=order, ordered=True)
     return sub.sort_values(["variant", "cache_size"])
 
@@ -536,6 +536,7 @@ def main(argv=None):
         if not (prev_dir / "metrics.csv").exists():
             raise SystemExit(f"error: {prev_dir}/metrics.csv not found")
         prev = pd.read_csv(prev_dir / "metrics.csv")
+        prev = prev[prev["matrix_size"].notna()]  # unrecognised traces aren't compared
         info_path = prev_dir / "run_info.json"
         prev_info = json.loads(info_path.read_text()) if info_path.exists() else None
         cmp = compare(df[df["matrix_size"].notna()], prev)
