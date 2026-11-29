@@ -53,6 +53,10 @@ inline std::string csv_escape(const std::string& value) {
 enum class ReplPolicy { LRU, FIFO, RANDOM };
 enum class OutputFormat { TEXT, JSON, CSV };
 
+constexpr uint32_t TENSOR_TAG_ACTIVATION = 1;
+constexpr uint32_t TENSOR_TAG_WEIGHT = 2;
+constexpr uint32_t TENSOR_TAG_OUTPUT = 3;
+
 // ---- 16-Byte Binary Trace Record -------------------------------------------
 #pragma pack(push, 1)
 struct TraceEntry {
@@ -82,6 +86,11 @@ struct CacheConfig {
     uint64_t dram_bandwidth_bytes_per_cycle = 16;
     ReplPolicy policy = ReplPolicy::LRU;
     bool flush_at_end = false;
+    bool split_tensor_buffers = false;
+    uint32_t weight_ways = 0;
+    bool bypass_output = false;
+    bool stride_prefetch_enabled = false;
+    uint32_t prefetch_distance = 1;
 
     std::string trace_path = "";
     OutputFormat out_fmt = OutputFormat::TEXT;
@@ -105,6 +114,15 @@ struct CacheConfig {
             return false;
         }
         if (hit_latency_cycles == 0 || dram_bandwidth_bytes_per_cycle == 0) return false;
+        if (split_tensor_buffers) {
+            const uint32_t partitioned_weight_ways =
+                weight_ways == 0 ? associativity / 2 : weight_ways;
+            if (associativity < 2 || partitioned_weight_ways == 0 ||
+                partitioned_weight_ways >= associativity) {
+                return false;
+            }
+        }
+        if (stride_prefetch_enabled && prefetch_distance == 0) return false;
         if (line_size > std::numeric_limits<uint64_t>::max() / associativity) return false;
         uint64_t set_lines = line_size * associativity;
         if (cache_size < set_lines || cache_size % set_lines != 0) return false;
@@ -122,6 +140,10 @@ struct CacheConfig {
             case ReplPolicy::RANDOM: return "RANDOM";
         }
         return "UNKNOWN";
+    }
+
+    uint32_t resolved_weight_ways() const {
+        return weight_ways == 0 ? associativity / 2 : weight_ways;
     }
 };
 
@@ -188,6 +210,11 @@ struct Stats {
     uint64_t dram_bytes_written = 0;
     uint64_t total_cycles = 0;
     uint64_t memory_stall_cycles = 0;
+    uint64_t bypassed_bytes = 0;
+    uint64_t bypass_misses = 0;
+    uint64_t prefetches_issued = 0;
+    uint64_t prefetches_useful = 0;
+    uint64_t prefetch_lead_cycles = 0;
 
     // Hit rate across individual cache-line accesses.
     double line_hit_rate() const {
@@ -197,6 +224,26 @@ struct Stats {
 
     // Kept as a source-compatible alias; this is also a line-based rate.
     double hit_rate() const { return line_hit_rate(); }
+
+    double prefetch_accuracy() const {
+        return prefetches_issued == 0
+            ? 0.0
+            : static_cast<double>(prefetches_useful) / prefetches_issued;
+    }
+
+    double prefetch_coverage() const {
+        uint64_t demand_misses = read_misses + write_misses - bypass_misses;
+        uint64_t covered_or_missed = demand_misses + prefetches_useful;
+        return covered_or_missed == 0
+            ? 0.0
+            : static_cast<double>(prefetches_useful) / covered_or_missed;
+    }
+
+    double prefetch_timeliness_cycles() const {
+        return prefetches_useful == 0
+            ? 0.0
+            : static_cast<double>(prefetch_lead_cycles) / prefetches_useful;
+    }
 };
 
 // ---- One cache line ---------------------------------------------------------
@@ -204,6 +251,8 @@ struct CacheLine {
     uint64_t tag = 0;
     bool valid = false;
     bool dirty = false;
+    bool prefetched = false;
+    uint64_t prefetched_at_cycle = 0;
     uint64_t lru_counter = 0;
     uint64_t fifo_stamp = 0;
 };
@@ -214,23 +263,38 @@ public:
     explicit CacheSet(uint32_t ways) : lines_(ways) {}
 
     int find(uint64_t tag) const {
-        for (size_t way = 0; way < lines_.size(); ++way)
+        return find(tag, 0, lines_.size());
+    }
+
+    int find(uint64_t tag, size_t way_begin, size_t way_end) const {
+        for (size_t way = way_begin; way < way_end; ++way)
             if (lines_[way].valid && lines_[way].tag == tag) return (int)way;
         return -1;
     }
 
     int pick_victim(ReplPolicy policy, std::mt19937_64& rng) const {
-        for (size_t way = 0; way < lines_.size(); ++way)
-            if (!lines_[way].valid) return (int)way;
-        if (policy == ReplPolicy::RANDOM) return (int)(rng() % lines_.size());
+        return pick_victim(policy, rng, 0, lines_.size());
+    }
 
-        int victim = 0;
-        for (size_t way = 1; way < lines_.size(); ++way) {
+    int pick_victim(
+        ReplPolicy policy,
+        std::mt19937_64& rng,
+        size_t way_begin,
+        size_t way_end
+    ) const {
+        for (size_t way = way_begin; way < way_end; ++way)
+            if (!lines_[way].valid) return (int)way;
+        if (policy == ReplPolicy::RANDOM) {
+            return static_cast<int>(way_begin + rng() % (way_end - way_begin));
+        }
+
+        size_t victim = way_begin;
+        for (size_t way = way_begin + 1; way < way_end; ++way) {
             uint64_t cand = (policy == ReplPolicy::LRU) ? lines_[way].lru_counter : lines_[way].fifo_stamp;
             uint64_t best = (policy == ReplPolicy::LRU) ? lines_[victim].lru_counter : lines_[victim].fifo_stamp;
-            if (cand < best) victim = (int)way;
+            if (cand < best) victim = way;
         }
-        return victim;
+        return static_cast<int>(victim);
     }
 
     CacheLine& at(int way) { return lines_[way]; }
@@ -250,7 +314,13 @@ public:
           shadow_fa_(cfg.cache_size / cfg.line_size),
           rng_(42) {}
 
-    bool access(uint64_t address, uint32_t size, bool is_write) {
+    bool access(
+        uint64_t address,
+        uint32_t size,
+        bool is_write,
+        uint32_t tensor_tag = 0,
+        uint8_t core_id = 0
+    ) {
         if (size == 0) size = 1;
         ++stats_.total_requests;
 
@@ -267,12 +337,25 @@ public:
             ++stats_.split_accesses;
         }
 
+        uint64_t remaining = last_address - address + 1;
+        uint64_t line_offset = address & make_mask(cfg_.offset_bits);
         bool all_hit = true;
         for (uint64_t blk = start_block;; ++blk) {
             uint64_t line_addr = blk << cfg_.offset_bits;
-            if (!access_single_line(line_addr, is_write)) {
+            uint64_t bytes_in_line = cfg_.line_size - line_offset;
+            uint64_t access_bytes = remaining < bytes_in_line ? remaining : bytes_in_line;
+            bool hit = cfg_.bypass_output && tensor_tag == TENSOR_TAG_OUTPUT
+                ? access_bypassed_line(is_write, access_bytes)
+                : access_single_line(line_addr, is_write, tensor_tag);
+            if (!hit) {
                 all_hit = false;
             }
+            if (cfg_.stride_prefetch_enabled && !is_write &&
+                !(cfg_.bypass_output && tensor_tag == TENSOR_TAG_OUTPUT)) {
+                observe_stride(line_addr >> cfg_.offset_bits, tensor_tag, core_id);
+            }
+            remaining -= access_bytes;
+            line_offset = 0;
             if (blk == end_block) break;
         }
         if (all_hit) {
@@ -300,23 +383,152 @@ public:
     const Stats& stats() const { return stats_; }
 
 private:
-    bool access_single_line(uint64_t line_aligned_addr, bool is_write) {
+    struct StrideState {
+        uint64_t previous_block = 0;
+        int64_t stride = 0;
+        uint32_t consistent_strides = 0;
+        bool initialized = false;
+    };
+
+    void way_range_for_tensor(uint32_t tensor_tag, size_t& begin, size_t& end) const {
+        begin = 0;
+        end = cfg_.associativity;
+        if (cfg_.split_tensor_buffers && tensor_tag == TENSOR_TAG_ACTIVATION) {
+            end = cfg_.associativity - cfg_.resolved_weight_ways();
+        } else if (cfg_.split_tensor_buffers && tensor_tag == TENSOR_TAG_WEIGHT) {
+            begin = cfg_.associativity - cfg_.resolved_weight_ways();
+        }
+    }
+
+    static bool compute_stride(uint64_t previous, uint64_t current, int64_t& stride) {
+        if (current >= previous) {
+            uint64_t difference = current - previous;
+            if (difference > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+            stride = static_cast<int64_t>(difference);
+        } else {
+            uint64_t difference = previous - current;
+            if (difference > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) return false;
+            stride = -static_cast<int64_t>(difference);
+        }
+        return true;
+    }
+
+    bool prefetch_target(uint64_t block, int64_t stride, uint64_t& target) const {
+        uint64_t magnitude = stride < 0
+            ? static_cast<uint64_t>(-(stride + 1)) + 1
+            : static_cast<uint64_t>(stride);
+        if (magnitude == 0 || cfg_.prefetch_distance >
+            std::numeric_limits<uint64_t>::max() / magnitude) {
+            return false;
+        }
+
+        uint64_t distance = magnitude * cfg_.prefetch_distance;
+        if (stride > 0) {
+            if (distance > std::numeric_limits<uint64_t>::max() - block) return false;
+            target = block + distance;
+        } else {
+            if (distance > block) return false;
+            target = block - distance;
+        }
+        return target <= (std::numeric_limits<uint64_t>::max() >> cfg_.offset_bits);
+    }
+
+    void observe_stride(uint64_t block, uint32_t tensor_tag, uint8_t core_id) {
+        if (tensor_tag != TENSOR_TAG_ACTIVATION && tensor_tag != TENSOR_TAG_WEIGHT) return;
+
+        uint64_t stream_key = (static_cast<uint64_t>(core_id) << 32) | tensor_tag;
+        StrideState& state = stride_states_[stream_key];
+        if (!state.initialized) {
+            state.previous_block = block;
+            state.initialized = true;
+            return;
+        }
+
+        int64_t observed_stride = 0;
+        if (!compute_stride(state.previous_block, block, observed_stride) || observed_stride == 0) {
+            state.previous_block = block;
+            state.stride = 0;
+            state.consistent_strides = 0;
+            return;
+        }
+
+        if (observed_stride == state.stride) {
+            if (state.consistent_strides < 2) ++state.consistent_strides;
+        } else {
+            state.stride = observed_stride;
+            state.consistent_strides = 1;
+        }
+        state.previous_block = block;
+
+        uint64_t target_block = 0;
+        if (state.consistent_strides >= 2 &&
+            prefetch_target(block, state.stride, target_block)) {
+            prefetch_block(target_block, tensor_tag);
+        }
+    }
+
+    void prefetch_block(uint64_t block, uint32_t tensor_tag) {
+        uint64_t line_aligned_addr = block << cfg_.offset_bits;
+        DecodedAddress d = decode(line_aligned_addr, cfg_);
+        CacheSet& set = sets_[d.index];
+        size_t way_begin = 0;
+        size_t way_end = 0;
+        way_range_for_tensor(tensor_tag, way_begin, way_end);
+        if (set.find(d.tag, way_begin, way_end) >= 0) return;
+
+        int victim = set.pick_victim(cfg_.policy, rng_, way_begin, way_end);
+        CacheLine& line = set.at(victim);
+        uint64_t transfer_bytes = cfg_.line_size;
+        if (line.valid) {
+            if (line.dirty) {
+                ++stats_.dirty_evictions;
+                stats_.dram_bytes_written += cfg_.line_size;
+                transfer_bytes = checked_add(transfer_bytes, cfg_.line_size);
+            } else {
+                ++stats_.clean_evictions;
+            }
+        }
+
+        ++clock_;
+        ++stats_.prefetches_issued;
+        stats_.dram_bytes_read += cfg_.line_size;
+        account_memory_stall(transfer_bytes, 0);
+        line.tag = d.tag;
+        line.valid = true;
+        line.dirty = false;
+        line.prefetched = true;
+        line.prefetched_at_cycle = stats_.total_cycles;
+        line.lru_counter = clock_;
+        line.fifo_stamp = clock_;
+    }
+
+    bool access_single_line(uint64_t line_aligned_addr, bool is_write, uint32_t tensor_tag) {
         ++clock_;
         ++stats_.line_accesses;
-        stats_.total_cycles = checked_cycle_add(stats_.total_cycles, cfg_.hit_latency_cycles);
+        stats_.total_cycles = checked_add(stats_.total_cycles, cfg_.hit_latency_cycles);
 
         DecodedAddress d = decode(line_aligned_addr, cfg_);
         CacheSet& set = sets_[d.index];
+        size_t way_begin = 0;
+        size_t way_end = 0;
+        way_range_for_tensor(tensor_tag, way_begin, way_end);
 
         bool hit_in_fa = shadow_fa_.access(d.block_addr);
         bool first_time_seen = seen_blocks_.insert(d.block_addr).second;
 
-        int way = set.find(d.tag);
+        int way = set.find(d.tag, way_begin, way_end);
 
         // ---- HIT ----
         if (way >= 0) {
             CacheLine& ln = set.at(way);
             ln.lru_counter = clock_;
+            if (ln.prefetched) {
+                ++stats_.prefetches_useful;
+                stats_.prefetch_lead_cycles = checked_add(
+                    stats_.prefetch_lead_cycles,
+                    stats_.total_cycles - ln.prefetched_at_cycle);
+                ln.prefetched = false;
+            }
             if (is_write) {
                 ln.dirty = true;
                 ++stats_.write_hits;
@@ -337,7 +549,7 @@ private:
             ++stats_.capacity_misses;
         }
 
-        int victim = set.pick_victim(cfg_.policy, rng_);
+        int victim = set.pick_victim(cfg_.policy, rng_, way_begin, way_end);
         CacheLine& ln = set.at(victim);
         uint64_t transfer_bytes = cfg_.line_size;
 
@@ -345,7 +557,7 @@ private:
             if (ln.dirty) {
                 ++stats_.dirty_evictions;
                 stats_.dram_bytes_written += cfg_.line_size;
-                transfer_bytes = checked_cycle_add(transfer_bytes, cfg_.line_size);
+                transfer_bytes = checked_add(transfer_bytes, cfg_.line_size);
             } else {
                 ++stats_.clean_evictions;
             }
@@ -355,15 +567,34 @@ private:
         ln.tag = d.tag;
         ln.valid = true;
         ln.dirty = is_write;
+        ln.prefetched = false;
+        ln.prefetched_at_cycle = 0;
         ln.lru_counter = clock_;
         ln.fifo_stamp = clock_;
         account_memory_stall(transfer_bytes, cfg_.miss_penalty_cycles);
         return false;
     }
 
-    static uint64_t checked_cycle_add(uint64_t value, uint64_t increment) {
+    bool access_bypassed_line(bool is_write, uint64_t access_bytes) {
+        ++clock_;
+        ++stats_.line_accesses;
+        stats_.total_cycles = checked_add(stats_.total_cycles, cfg_.hit_latency_cycles);
+        stats_.bypassed_bytes += access_bytes;
+        ++stats_.bypass_misses;
+        if (is_write) {
+            ++stats_.write_misses;
+            stats_.dram_bytes_written += access_bytes;
+        } else {
+            ++stats_.read_misses;
+            stats_.dram_bytes_read += access_bytes;
+        }
+        account_memory_stall(access_bytes, cfg_.miss_penalty_cycles);
+        return false;
+    }
+
+    static uint64_t checked_add(uint64_t value, uint64_t increment) {
         if (increment > std::numeric_limits<uint64_t>::max() - value) {
-            throw std::overflow_error("simulated cycle count overflow");
+            throw std::overflow_error("simulated counter overflow");
         }
         return value + increment;
     }
@@ -375,10 +606,10 @@ private:
             : request_cycle;
         const uint64_t bandwidth = cfg_.dram_bandwidth_bytes_per_cycle;
         const uint64_t transfer_cycles = bytes / bandwidth + (bytes % bandwidth != 0);
-        const uint64_t transfer_end = checked_cycle_add(queue_start, transfer_cycles);
-        const uint64_t completion_cycle = checked_cycle_add(transfer_end, latency_cycles);
+        const uint64_t transfer_end = checked_add(queue_start, transfer_cycles);
+        const uint64_t completion_cycle = checked_add(transfer_end, latency_cycles);
 
-        stats_.memory_stall_cycles = checked_cycle_add(
+        stats_.memory_stall_cycles = checked_add(
             stats_.memory_stall_cycles, completion_cycle - request_cycle);
         stats_.total_cycles = completion_cycle;
         dram_available_cycle_ = transfer_end;
@@ -388,6 +619,7 @@ private:
     std::vector<CacheSet> sets_;
     ShadowFullyAssocLRU shadow_fa_;
     std::unordered_set<uint64_t> seen_blocks_;
+    std::unordered_map<uint64_t, StrideState> stride_states_;
     std::mt19937_64 rng_;
     uint64_t clock_ = 0;
     uint64_t dram_available_cycle_ = 0;

@@ -18,6 +18,7 @@ Environment:
   CACHE_SIZES  Space-separated cache sizes in bytes (default: "512 1024 2048 4096")
   SIM_ARGS     Extra simulator options, e.g. "--assoc 4 --policy fifo --flush"
   TRACE_ARGS   Extra trace_gen.py options, e.g. "--sizes 32 64"
+  RESULTS_FILE CSV output path (default: "output/results.csv")
 
 trace_gen.py always runs with .venv/bin/python (create it with 'make setup').
 EOF
@@ -41,7 +42,7 @@ fi
 cd "$(dirname "$0")/.."
 
 TRACE_DIR="output/traces"
-RESULTS="output/results.csv"
+RESULTS="${RESULTS_FILE:-output/results.csv}"
 VENV_PYTHON=".venv/bin/python"
 CACHE_SIZES="${CACHE_SIZES:-512 1024 2048 4096}"
 SIM_ARGS="${SIM_ARGS:-}"

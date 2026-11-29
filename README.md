@@ -3,7 +3,7 @@
 Memory behavior of ML kernels: how GEMM loop order, data layout, precision and tiling affect cache behavior.
 
 - **Stage 1** (`trace_gen.py`): generates binary memory-access traces for GEMM variants into `output/traces/`. `Systems_project_Section_1.ipynb` is the exploration notebook behind it; it imports `trace_gen.py` and adds correctness checks, visualizations and experiments.
-- **Stage 2** (`src/`): C++ cache simulator that reads a trace and reports hits, misses, a 3C miss breakdown (compulsory / conflict / capacity) and DRAM traffic.
+- **Stage 2** (`src/`): C++ cache simulator that reads a trace and reports cache behavior, DRAM traffic, cycle estimates, and optional tensor partitioning and stride-prefetch metrics.
 
 ## Prerequisites
 
@@ -105,9 +105,13 @@ build/cache_sim --trace output/traces/gemm_32_ijk_row_major_fp32.bin --size 2048
 build/cache_sim --help
 ```
 
-Options: `--size`, `--line`, `--assoc` (cache geometry, in bytes and ways), `--hit-latency`, `--miss-penalty`, `--dram-bandwidth` (bytes/cycle), `--policy lru|fifo|random`, `--flush`, `--json` / `--csv` / `--no-header` (output format), and `--dump N`.
+Options: `--size`, `--line`, `--assoc` (cache geometry, in bytes and ways), `--hit-latency`, `--miss-penalty`, `--dram-bandwidth` (bytes/cycle), `--split-buffers`, `--weight-ways`, `--bypass-output`, `--prefetch`, `--prefetch-distance`, `--policy lru|fifo|random`, `--flush`, `--json` / `--csv` / `--no-header`, and `--dump N`.
 
-The cycle model charges each cache-line lookup its hit latency (default 1 cycle). A miss adds the configured miss penalty (default 100 cycles) and serialized DRAM transfer time, calculated as `ceil(transferred bytes / bandwidth)` (default 16 bytes/cycle); dirty writebacks and end-of-run flushes also consume bandwidth. `total_cycles` includes lookup and memory cycles; `memory_stall_cycles` includes miss penalty, queue wait and transfer time, but excludes hit lookup latency. This is a single-issue trace model with no overlap from computation or multiple outstanding demand accesses.
+The cycle model charges each cache-line lookup its hit latency (default 1 cycle). A miss adds the configured miss penalty (default 100 cycles) and serialized DRAM transfer time, calculated as `ceil(transferred bytes / bandwidth)` (default 16 bytes/cycle); dirty writebacks and end-of-run flushes also consume bandwidth. `total_cycles` includes lookup and memory cycles; `memory_stall_cycles` includes miss penalty and DRAM transfer service cycles, but excludes hit lookup latency. This is a single-issue trace model with no compute overlap or multiple outstanding demand accesses.
+
+`--split-buffers` partitions each set's ways between activation tag 1 and weight tag 2; by default each receives half the ways. `--weight-ways N` selects the weight partition size and enables splitting. `--bypass-output` makes output tag 3 accesses bypass allocation; bypassed accesses count as misses but transfer only the requested bytes and cannot evict cached lines. Both policies are opt-in. CSV/JSON output includes the active settings and bypass counters.
+
+`--prefetch` enables a stride prefetcher keyed by core and tensor tag. It begins prefetching after observing two consecutive equal nonzero strides; `--prefetch-distance N` changes the lookahead in cache lines and also enables it. Prefetches count as DRAM reads and consume bandwidth service cycles; their miss latency is assumed to overlap other work. Accuracy is useful prefetches / issued prefetches; coverage is useful prefetches / (demand misses + useful prefetches); timeliness is reported as the mean cycle lead between a fill and its demand use (lower is closer to use). These cycle figures are trace-level approximations, not a compute-overlap model.
 
 ### Trace format
 

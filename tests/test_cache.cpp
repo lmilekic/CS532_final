@@ -1,4 +1,5 @@
 #include "../src/cache.h"
+#include <cmath>
 #include <cstdio>
 #include <fstream>
 #include <gtest/gtest.h>
@@ -34,6 +35,12 @@ TEST(CacheTest, ConfigAndDecode) {
     CacheConfig invalid_bandwidth;
     invalid_bandwidth.dram_bandwidth_bytes_per_cycle = 0;
     ASSERT_TRUE(!invalid_bandwidth.finalize());
+
+    CacheConfig invalid_split;
+    invalid_split.split_tensor_buffers = true;
+    invalid_split.associativity = 1;
+    invalid_split.cache_size = 64;
+    ASSERT_TRUE(!invalid_split.finalize());
 
     DecodedAddress d = decode(0x123456789ABCDEF0ULL, fa);
     ASSERT_EQ(d.offset, 0x30ULL);
@@ -295,6 +302,86 @@ TEST(CacheTest, MultiSetIsolation) {
     ASSERT_EQ(cache.stats().read_hits, 1ULL);
 }
 
+TEST(CacheTest, TensorBufferPartitions) {
+    CacheConfig cfg;
+    cfg.cache_size = 256;
+    cfg.line_size = 64;
+    cfg.associativity = 4;
+    cfg.split_tensor_buffers = true;
+    cfg.weight_ways = 2;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_TRUE(!cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x1000, 4, false, TENSOR_TAG_WEIGHT));
+    ASSERT_TRUE(!cache.access(0x1040, 4, false, TENSOR_TAG_WEIGHT));
+    ASSERT_TRUE(!cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
+
+    ASSERT_TRUE(cache.access(0x1000, 4, false, TENSOR_TAG_WEIGHT));
+    ASSERT_TRUE(!cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().read_hits, 1ULL);
+    ASSERT_EQ(cache.stats().read_misses, 6ULL);
+}
+
+TEST(CacheTest, OutputStreamingBypass) {
+    CacheConfig cfg;
+    cfg.cache_size = 64;
+    cfg.line_size = 64;
+    cfg.associativity = 1;
+    cfg.bypass_output = true;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_TRUE(!cache.access(0x00, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x3E, 4, true, TENSOR_TAG_OUTPUT));
+    ASSERT_TRUE(cache.access(0x00, 4, false, TENSOR_TAG_ACTIVATION));
+
+    ASSERT_EQ(cache.stats().total_requests, 3ULL);
+    ASSERT_EQ(cache.stats().line_accesses, 4ULL);
+    ASSERT_EQ(cache.stats().split_accesses, 1ULL);
+    ASSERT_EQ(cache.stats().bypassed_bytes, 4ULL);
+    ASSERT_EQ(cache.stats().bypass_misses, 2ULL);
+    ASSERT_EQ(cache.stats().read_hits, 1ULL);
+    ASSERT_EQ(cache.stats().read_misses, 1ULL);
+    ASSERT_EQ(cache.stats().write_misses, 2ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_read, 64ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_written, 4ULL);
+    ASSERT_EQ(cache.stats().clean_evictions, 0ULL);
+    ASSERT_EQ(cache.stats().dirty_evictions, 0ULL);
+}
+
+TEST(CacheTest, StridePrefetcherMetrics) {
+    CacheConfig cfg;
+    cfg.cache_size = 512;
+    cfg.line_size = 64;
+    cfg.associativity = 8;
+    cfg.hit_latency_cycles = 1;
+    cfg.miss_penalty_cycles = 0;
+    cfg.dram_bandwidth_bytes_per_cycle = 64;
+    cfg.stride_prefetch_enabled = true;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_TRUE(!cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
+    ASSERT_EQ(cache.stats().prefetches_useful, 0ULL);
+
+    ASSERT_TRUE(cache.access(0x0C0, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().read_misses, 3ULL);
+    ASSERT_EQ(cache.stats().read_hits, 1ULL);
+    ASSERT_EQ(cache.stats().prefetches_issued, 2ULL);
+    ASSERT_EQ(cache.stats().prefetches_useful, 1ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_read, 320ULL);
+    ASSERT_EQ(cache.stats().total_cycles, 9ULL);
+    ASSERT_EQ(cache.stats().memory_stall_cycles, 5ULL);
+    ASSERT_TRUE(std::abs(cache.stats().prefetch_accuracy() - 0.5) < 0.0001);
+    ASSERT_TRUE(std::abs(cache.stats().prefetch_coverage() - 0.25) < 0.0001);
+    ASSERT_TRUE(std::abs(cache.stats().prefetch_timeliness_cycles() - 1.0) < 0.0001);
+}
+
 TEST(CacheTest, ZeroSizeAccess) {
     CacheConfig cfg;
     cfg.cache_size = 128;
@@ -540,7 +627,8 @@ TEST(CacheTest, StatisticsInvariants) {
         s.read_misses + s.write_misses,
         s.compulsory_misses +
         s.conflict_misses +
-        s.capacity_misses
+        s.capacity_misses +
+        s.bypass_misses
     );
 }
 

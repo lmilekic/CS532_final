@@ -12,6 +12,14 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                   << "  \"line_size\": " << cfg.line_size << ",\n"
                   << "  \"associativity\": " << cfg.associativity << ",\n"
                   << "  \"num_sets\": " << cfg.num_sets << ",\n"
+                  << "  \"hit_latency_cycles\": " << cfg.hit_latency_cycles << ",\n"
+                  << "  \"miss_penalty_cycles\": " << cfg.miss_penalty_cycles << ",\n"
+                  << "  \"dram_bandwidth_bytes_per_cycle\": " << cfg.dram_bandwidth_bytes_per_cycle << ",\n"
+                  << "  \"split_tensor_buffers\": " << (cfg.split_tensor_buffers ? "true" : "false") << ",\n"
+                  << "  \"weight_ways\": " << (cfg.split_tensor_buffers ? cfg.resolved_weight_ways() : 0) << ",\n"
+                  << "  \"bypass_output\": " << (cfg.bypass_output ? "true" : "false") << ",\n"
+                  << "  \"stride_prefetch_enabled\": " << (cfg.stride_prefetch_enabled ? "true" : "false") << ",\n"
+                  << "  \"prefetch_distance\": " << cfg.prefetch_distance << ",\n"
                   << "  \"policy\": \"" << cfg.policy_name() << "\",\n"
                   << "  \"total_requests\": " << s.total_requests << ",\n"
                   << "  \"request_hits\": " << s.request_hits << ",\n"
@@ -32,7 +40,14 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                   << "  \"dram_bytes_read\": " << s.dram_bytes_read << ",\n"
                   << "  \"dram_bytes_written\": " << s.dram_bytes_written << ",\n"
                   << "  \"total_cycles\": " << s.total_cycles << ",\n"
-                  << "  \"memory_stall_cycles\": " << s.memory_stall_cycles << "\n"
+                  << "  \"memory_stall_cycles\": " << s.memory_stall_cycles << ",\n"
+                  << "  \"bypassed_bytes\": " << s.bypassed_bytes << ",\n"
+                  << "  \"bypass_misses\": " << s.bypass_misses << ",\n"
+                  << "  \"prefetches_issued\": " << s.prefetches_issued << ",\n"
+                  << "  \"prefetches_useful\": " << s.prefetches_useful << ",\n"
+                  << "  \"prefetch_accuracy\": " << s.prefetch_accuracy() << ",\n"
+                  << "  \"prefetch_coverage\": " << s.prefetch_coverage() << ",\n"
+                  << "  \"prefetch_timeliness_cycles\": " << s.prefetch_timeliness_cycles() << "\n"
                   << "}\n";
     } else if (cfg.out_fmt == OutputFormat::CSV) {
         if (cfg.csv_header) {
@@ -41,7 +56,12 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                       << "read_hits,write_hits,read_misses,write_misses,line_hit_rate,"
                       << "compulsory_misses,conflict_misses,capacity_misses,"
                       << "clean_evictions,dirty_evictions,flushed_dirty_lines,"
-                      << "dram_bytes_read,dram_bytes_written,total_cycles,memory_stall_cycles\n";
+                      << "dram_bytes_read,dram_bytes_written,total_cycles,memory_stall_cycles,"
+                      << "hit_latency_cycles,miss_penalty_cycles,dram_bandwidth_bytes_per_cycle,"
+                      << "split_tensor_buffers,weight_ways,bypass_output,"
+                      << "bypassed_bytes,bypass_misses,stride_prefetch_enabled,prefetch_distance,"
+                      << "prefetches_issued,prefetches_useful,prefetch_accuracy,prefetch_coverage,"
+                      << "prefetch_timeliness_cycles\n";
         }
         std::cout << std::fixed << std::setprecision(6)
                   << csv_escape(cfg.trace_path) << "," << cfg.cache_size << "," << cfg.line_size << ","
@@ -53,7 +73,18 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                   << s.compulsory_misses << "," << s.conflict_misses << "," << s.capacity_misses << ","
                   << s.clean_evictions << "," << s.dirty_evictions << "," << s.flushed_dirty_lines << ","
                   << s.dram_bytes_read << "," << s.dram_bytes_written << ","
-                  << s.total_cycles << "," << s.memory_stall_cycles << "\n";
+                  << s.total_cycles << "," << s.memory_stall_cycles << ","
+                  << cfg.hit_latency_cycles << "," << cfg.miss_penalty_cycles << ","
+                  << cfg.dram_bandwidth_bytes_per_cycle << ","
+                  << (cfg.split_tensor_buffers ? 1 : 0) << ","
+                  << (cfg.split_tensor_buffers ? cfg.resolved_weight_ways() : 0) << ","
+                  << (cfg.bypass_output ? 1 : 0) << ","
+                  << s.bypassed_bytes << "," << s.bypass_misses << ","
+                  << (cfg.stride_prefetch_enabled ? 1 : 0) << ","
+                  << cfg.prefetch_distance << ","
+                  << s.prefetches_issued << "," << s.prefetches_useful << ","
+                  << s.prefetch_accuracy() << "," << s.prefetch_coverage() << ","
+                  << s.prefetch_timeliness_cycles() << "\n";
     } else {
         std::cout << std::fixed << std::setprecision(2)
                   << "Config: " << cfg.cache_size << "B, " << cfg.line_size << "B line, "
@@ -75,7 +106,17 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                   << "DRAM Traffic: read=" << s.dram_bytes_read << " B"
                   << ", written=" << s.dram_bytes_written << " B\n"
                   << "Timing: total=" << s.total_cycles << " cycles"
-                  << ", memory stall=" << s.memory_stall_cycles << " cycles\n";
+                  << ", memory stall=" << s.memory_stall_cycles << " cycles\n"
+                  << "Tensor buffers: split=" << (cfg.split_tensor_buffers ? "yes" : "no")
+                  << ", weight ways=" << (cfg.split_tensor_buffers ? cfg.resolved_weight_ways() : 0)
+                  << ", output bypass=" << (cfg.bypass_output ? "yes" : "no") << "\n"
+                  << "Bypassed: " << s.bypass_misses << " line accesses, "
+                  << s.bypassed_bytes << " B\n"
+                  << "Prefetch: issued=" << s.prefetches_issued
+                  << ", useful=" << s.prefetches_useful
+                  << ", accuracy=" << s.prefetch_accuracy()
+                  << ", coverage=" << s.prefetch_coverage()
+                  << ", mean lead=" << s.prefetch_timeliness_cycles() << " cycles\n";
     }
 }
 
@@ -90,6 +131,11 @@ inline void print_usage(const char* prog) {
               << "  --hit-latency <cycles>    Cache hit latency (default: 1)\n"
               << "  --miss-penalty <cycles>   DRAM miss latency (default: 100)\n"
               << "  --dram-bandwidth <B/cycle> DRAM bandwidth cap (default: 16)\n"
+              << "  --split-buffers      Partition cache ways between activation and weight tags\n"
+              << "  --weight-ways <ways> Weight partition size (default: half the ways)\n"
+              << "  --bypass-output      Bypass cache allocation for output-tagged accesses\n"
+              << "  --prefetch           Enable the stride prefetcher\n"
+              << "  --prefetch-distance <lines> Prefetch distance (default: 1)\n"
               << "  --policy <name>      Replacement policy: lru | fifo | random (default: lru)\n"
               << "  --flush              Flush remaining dirty lines to DRAM at end of simulation\n"
               << "  --json               Output stats in JSON format\n"
@@ -161,6 +207,30 @@ inline bool parse_args(int argc, char* argv[], CacheConfig& cfg) {
                 std::cerr << "Error: DRAM bandwidth must be a positive integer in bytes/cycle.\n";
                 return false;
             }
+        } else if (arg == "--split-buffers") {
+            cfg.split_tensor_buffers = true;
+        } else if (arg == "--weight-ways" && i + 1 < argc) {
+            uint64_t ways = 0;
+            if (!parse_uint64_argument(argv[++i], ways) || ways == 0 ||
+                ways > std::numeric_limits<uint32_t>::max()) {
+                std::cerr << "Error: Weight ways must be a positive 32-bit integer.\n";
+                return false;
+            }
+            cfg.weight_ways = static_cast<uint32_t>(ways);
+            cfg.split_tensor_buffers = true;
+        } else if (arg == "--bypass-output") {
+            cfg.bypass_output = true;
+        } else if (arg == "--prefetch") {
+            cfg.stride_prefetch_enabled = true;
+        } else if (arg == "--prefetch-distance" && i + 1 < argc) {
+            uint64_t distance = 0;
+            if (!parse_uint64_argument(argv[++i], distance) || distance == 0 ||
+                distance > std::numeric_limits<uint32_t>::max()) {
+                std::cerr << "Error: Prefetch distance must be a positive 32-bit integer.\n";
+                return false;
+            }
+            cfg.prefetch_distance = static_cast<uint32_t>(distance);
+            cfg.stride_prefetch_enabled = true;
         } else if (arg == "--policy" && i + 1 < argc) {
             std::string p = argv[++i];
             if (p == "lru" || p == "LRU") cfg.policy = ReplPolicy::LRU;
@@ -241,7 +311,7 @@ int main(int argc, char* argv[]) {
                 }
                 ++entries_seen;
 
-                cache.access(entry.address, entry.size, is_write);
+                cache.access(entry.address, entry.size, is_write, entry.tensor_tag, entry.core_id);
             }
         }
 
