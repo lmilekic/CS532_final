@@ -45,6 +45,8 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                   << "  \"bypass_misses\": " << s.bypass_misses << ",\n"
                   << "  \"prefetches_issued\": " << s.prefetches_issued << ",\n"
                   << "  \"prefetches_useful\": " << s.prefetches_useful << ",\n"
+                  << "  \"prefetch_late_uses\": " << s.prefetch_late_uses << ",\n"
+                  << "  \"prefetch_lateness_cycles\": " << s.prefetch_lateness_cycles << ",\n"
                   << "  \"prefetch_accuracy\": " << s.prefetch_accuracy() << ",\n"
                   << "  \"prefetch_coverage\": " << s.prefetch_coverage() << ",\n"
                   << "  \"prefetch_timeliness_cycles\": " << s.prefetch_timeliness_cycles() << "\n"
@@ -60,7 +62,8 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                       << "hit_latency_cycles,miss_penalty_cycles,dram_bandwidth_bytes_per_cycle,"
                       << "split_tensor_buffers,weight_ways,bypass_output,"
                       << "bypassed_bytes,bypass_misses,stride_prefetch_enabled,prefetch_distance,"
-                      << "prefetches_issued,prefetches_useful,prefetch_accuracy,prefetch_coverage,"
+                      << "prefetches_issued,prefetches_useful,prefetch_late_uses,"
+                      << "prefetch_lateness_cycles,prefetch_accuracy,prefetch_coverage,"
                       << "prefetch_timeliness_cycles\n";
         }
         std::cout << std::fixed << std::setprecision(6)
@@ -83,6 +86,7 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                   << (cfg.stride_prefetch_enabled ? 1 : 0) << ","
                   << cfg.prefetch_distance << ","
                   << s.prefetches_issued << "," << s.prefetches_useful << ","
+                  << s.prefetch_late_uses << "," << s.prefetch_lateness_cycles << ","
                   << s.prefetch_accuracy() << "," << s.prefetch_coverage() << ","
                   << s.prefetch_timeliness_cycles() << "\n";
     } else {
@@ -116,6 +120,8 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                   << ", useful=" << s.prefetches_useful
                   << ", accuracy=" << s.prefetch_accuracy()
                   << ", coverage=" << s.prefetch_coverage()
+                  << ", late uses=" << s.prefetch_late_uses
+                  << ", lateness=" << s.prefetch_lateness_cycles << " cycles"
                   << ", mean lead=" << s.prefetch_timeliness_cycles() << " cycles\n";
     }
 }

@@ -324,6 +324,25 @@ TEST(CacheTest, TensorBufferPartitions) {
     ASSERT_EQ(cache.stats().read_misses, 6ULL);
 }
 
+TEST(CacheTest, SplitBuffersSharedTagFindsExistingLine) {
+    CacheConfig cfg;
+    cfg.cache_size = 256;
+    cfg.line_size = 64;
+    cfg.associativity = 4;
+    cfg.split_tensor_buffers = true;
+    cfg.weight_ways = 2;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_TRUE(!cache.access(0x000, 4, false, 0));
+    ASSERT_TRUE(cache.access(0x000, 4, false, TENSOR_TAG_WEIGHT));
+    ASSERT_TRUE(cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+
+    ASSERT_EQ(cache.stats().read_misses, 1ULL);
+    ASSERT_EQ(cache.stats().read_hits, 2ULL);
+    ASSERT_EQ(cache.stats().compulsory_misses, 1ULL);
+}
+
 TEST(CacheTest, OutputStreamingBypass) {
     CacheConfig cfg;
     cfg.cache_size = 64;
@@ -349,6 +368,10 @@ TEST(CacheTest, OutputStreamingBypass) {
     ASSERT_EQ(cache.stats().dram_bytes_written, 4ULL);
     ASSERT_EQ(cache.stats().clean_evictions, 0ULL);
     ASSERT_EQ(cache.stats().dirty_evictions, 0ULL);
+    ASSERT_EQ(
+        cache.stats().read_misses + cache.stats().write_misses - cache.stats().bypass_misses,
+        cache.stats().compulsory_misses + cache.stats().conflict_misses +
+            cache.stats().capacity_misses);
 }
 
 TEST(CacheTest, StridePrefetcherMetrics) {
@@ -368,18 +391,137 @@ TEST(CacheTest, StridePrefetcherMetrics) {
     ASSERT_TRUE(!cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
     ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
     ASSERT_EQ(cache.stats().prefetches_useful, 0ULL);
+    ASSERT_EQ(cache.stats().total_cycles, 6ULL);
+    ASSERT_EQ(cache.stats().memory_stall_cycles, 3ULL);
+    ASSERT_EQ(cache.stats().prefetch_late_uses, 0ULL);
 
+    ASSERT_TRUE(cache.access(0x000, 4, false, TENSOR_TAG_WEIGHT, 1));
     ASSERT_TRUE(cache.access(0x0C0, 4, false, TENSOR_TAG_ACTIVATION));
     ASSERT_EQ(cache.stats().read_misses, 3ULL);
-    ASSERT_EQ(cache.stats().read_hits, 1ULL);
+    ASSERT_EQ(cache.stats().read_hits, 2ULL);
     ASSERT_EQ(cache.stats().prefetches_issued, 2ULL);
     ASSERT_EQ(cache.stats().prefetches_useful, 1ULL);
     ASSERT_EQ(cache.stats().dram_bytes_read, 320ULL);
-    ASSERT_EQ(cache.stats().total_cycles, 9ULL);
-    ASSERT_EQ(cache.stats().memory_stall_cycles, 5ULL);
+    ASSERT_EQ(cache.stats().total_cycles, 8ULL);
+    ASSERT_EQ(cache.stats().memory_stall_cycles, 3ULL);
+    ASSERT_EQ(cache.stats().prefetch_late_uses, 0ULL);
+    ASSERT_EQ(cache.stats().prefetch_lateness_cycles, 0ULL);
     ASSERT_TRUE(std::abs(cache.stats().prefetch_accuracy() - 0.5) < 0.0001);
     ASSERT_TRUE(std::abs(cache.stats().prefetch_coverage() - 0.25) < 0.0001);
     ASSERT_TRUE(std::abs(cache.stats().prefetch_timeliness_cycles() - 1.0) < 0.0001);
+    ASSERT_EQ(
+        cache.stats().read_misses + cache.stats().write_misses,
+        cache.stats().compulsory_misses + cache.stats().conflict_misses +
+            cache.stats().capacity_misses);
+}
+
+TEST(CacheTest, LatePrefetchStallsOnDemand) {
+    CacheConfig cfg;
+    cfg.cache_size = 512;
+    cfg.line_size = 64;
+    cfg.associativity = 8;
+    cfg.hit_latency_cycles = 1;
+    cfg.miss_penalty_cycles = 10;
+    cfg.dram_bandwidth_bytes_per_cycle = 8;
+    cfg.stride_prefetch_enabled = true;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_TRUE(!cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
+    ASSERT_EQ(cache.stats().total_cycles, 57ULL);
+    ASSERT_EQ(cache.stats().memory_stall_cycles, 54ULL);
+
+    ASSERT_TRUE(cache.access(0x0C0, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_useful, 1ULL);
+    ASSERT_EQ(cache.stats().prefetch_late_uses, 1ULL);
+    ASSERT_EQ(cache.stats().prefetch_lateness_cycles, 7ULL);
+    ASSERT_EQ(cache.stats().memory_stall_cycles, 61ULL);
+    ASSERT_EQ(cache.stats().total_cycles, 65ULL);
+    ASSERT_TRUE(std::abs(cache.stats().prefetch_timeliness_cycles() + 7.0) < 0.0001);
+}
+
+TEST(CacheTest, PrefetchOverlapsTriggeringMissLatency) {
+    CacheConfig cfg;
+    cfg.cache_size = 512;
+    cfg.line_size = 64;
+    cfg.associativity = 8;
+    cfg.hit_latency_cycles = 1;
+    cfg.miss_penalty_cycles = 10;
+    cfg.dram_bandwidth_bytes_per_cycle = 64;
+    cfg.stride_prefetch_enabled = true;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_TRUE(!cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().total_cycles, 36ULL);
+    ASSERT_EQ(cache.stats().memory_stall_cycles, 33ULL);
+
+    ASSERT_TRUE(cache.access(0x0C0, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_useful, 1ULL);
+    ASSERT_EQ(cache.stats().prefetch_late_uses, 0ULL);
+    ASSERT_EQ(cache.stats().memory_stall_cycles, 33ULL);
+    ASSERT_EQ(cache.stats().total_cycles, 37ULL);
+    ASSERT_TRUE(std::abs(cache.stats().prefetch_timeliness_cycles()) < 0.0001);
+}
+
+TEST(CacheTest, PrefetchReservesBandwidthForDemand) {
+    CacheConfig cfg;
+    cfg.cache_size = 512;
+    cfg.line_size = 64;
+    cfg.associativity = 8;
+    cfg.hit_latency_cycles = 1;
+    cfg.miss_penalty_cycles = 0;
+    cfg.dram_bandwidth_bytes_per_cycle = 8;
+    cfg.stride_prefetch_enabled = true;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_TRUE(!cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(!cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().total_cycles, 27ULL);
+    ASSERT_EQ(cache.stats().memory_stall_cycles, 24ULL);
+    ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
+
+    ASSERT_TRUE(!cache.access(0x100, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().total_cycles, 43ULL);
+    ASSERT_EQ(cache.stats().memory_stall_cycles, 39ULL);
+}
+
+TEST(CacheTest, EvictedPendingPrefetchIsNotUseful) {
+    CacheConfig cfg;
+    cfg.cache_size = 512;
+    cfg.line_size = 64;
+    cfg.associativity = 8;
+    cfg.hit_latency_cycles = 1;
+    cfg.miss_penalty_cycles = 1000;
+    cfg.dram_bandwidth_bytes_per_cycle = 64;
+    cfg.stride_prefetch_enabled = true;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    for (uint64_t block : {0ULL, 1ULL, 2ULL, 4ULL, 5ULL, 6ULL, 7ULL, 8ULL}) {
+        ASSERT_TRUE(!cache.access(block * 64, 4, false, 0));
+    }
+
+    ASSERT_TRUE(cache.access(0x000, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(cache.access(0x040, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_TRUE(cache.access(0x080, 4, false, TENSOR_TAG_ACTIVATION));
+    ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
+    ASSERT_EQ(cache.stats().prefetches_useful, 0ULL);
+
+    for (uint64_t block : {0ULL, 1ULL, 2ULL, 5ULL, 6ULL, 7ULL, 8ULL}) {
+        ASSERT_TRUE(cache.access(block * 64, 4, false, 0));
+    }
+    ASSERT_TRUE(!cache.access(0x240, 4, false, 0));
+    ASSERT_TRUE(!cache.access(0x0C0, 4, false, 0));
+    ASSERT_EQ(cache.stats().prefetches_issued, 1ULL);
+    ASSERT_EQ(cache.stats().prefetches_useful, 0ULL);
 }
 
 TEST(CacheTest, ZeroSizeAccess) {

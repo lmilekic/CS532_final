@@ -215,6 +215,8 @@ struct Stats {
     uint64_t prefetches_issued = 0;
     uint64_t prefetches_useful = 0;
     uint64_t prefetch_lead_cycles = 0;
+    uint64_t prefetch_late_uses = 0;
+    uint64_t prefetch_lateness_cycles = 0;
 
     // Hit rate across individual cache-line accesses.
     double line_hit_rate() const {
@@ -242,7 +244,8 @@ struct Stats {
     double prefetch_timeliness_cycles() const {
         return prefetches_useful == 0
             ? 0.0
-            : static_cast<double>(prefetch_lead_cycles) / prefetches_useful;
+            : (static_cast<double>(prefetch_lead_cycles) -
+               static_cast<double>(prefetch_lateness_cycles)) / prefetches_useful;
     }
 };
 
@@ -252,7 +255,7 @@ struct CacheLine {
     bool valid = false;
     bool dirty = false;
     bool prefetched = false;
-    uint64_t prefetched_at_cycle = 0;
+    uint64_t ready_cycle = 0;
     uint64_t lru_counter = 0;
     uint64_t fifo_stamp = 0;
 };
@@ -344,15 +347,20 @@ public:
             uint64_t line_addr = blk << cfg_.offset_bits;
             uint64_t bytes_in_line = cfg_.line_size - line_offset;
             uint64_t access_bytes = remaining < bytes_in_line ? remaining : bytes_in_line;
+            const bool observe_prefetch = cfg_.stride_prefetch_enabled && !is_write &&
+                !(cfg_.bypass_output && tensor_tag == TENSOR_TAG_OUTPUT);
+            const uint64_t prefetch_issue_cycle = observe_prefetch
+                ? checked_add(stats_.total_cycles, cfg_.hit_latency_cycles)
+                : 0;
             bool hit = cfg_.bypass_output && tensor_tag == TENSOR_TAG_OUTPUT
                 ? access_bypassed_line(is_write, access_bytes)
                 : access_single_line(line_addr, is_write, tensor_tag);
             if (!hit) {
                 all_hit = false;
             }
-            if (cfg_.stride_prefetch_enabled && !is_write &&
-                !(cfg_.bypass_output && tensor_tag == TENSOR_TAG_OUTPUT)) {
-                observe_stride(line_addr >> cfg_.offset_bits, tensor_tag, core_id);
+            if (observe_prefetch) {
+                observe_stride(
+                    line_addr >> cfg_.offset_bits, tensor_tag, core_id, prefetch_issue_cycle);
             }
             remaining -= access_bytes;
             line_offset = 0;
@@ -433,7 +441,12 @@ private:
         return target <= (std::numeric_limits<uint64_t>::max() >> cfg_.offset_bits);
     }
 
-    void observe_stride(uint64_t block, uint32_t tensor_tag, uint8_t core_id) {
+    void observe_stride(
+        uint64_t block,
+        uint32_t tensor_tag,
+        uint8_t core_id,
+        uint64_t issue_cycle
+    ) {
         if (tensor_tag != TENSOR_TAG_ACTIVATION && tensor_tag != TENSOR_TAG_WEIGHT) return;
 
         uint64_t stream_key = (static_cast<uint64_t>(core_id) << 32) | tensor_tag;
@@ -463,18 +476,18 @@ private:
         uint64_t target_block = 0;
         if (state.consistent_strides >= 2 &&
             prefetch_target(block, state.stride, target_block)) {
-            prefetch_block(target_block, tensor_tag);
+            prefetch_block(target_block, tensor_tag, issue_cycle);
         }
     }
 
-    void prefetch_block(uint64_t block, uint32_t tensor_tag) {
+    void prefetch_block(uint64_t block, uint32_t tensor_tag, uint64_t issue_cycle) {
         uint64_t line_aligned_addr = block << cfg_.offset_bits;
         DecodedAddress d = decode(line_aligned_addr, cfg_);
         CacheSet& set = sets_[d.index];
         size_t way_begin = 0;
         size_t way_end = 0;
         way_range_for_tensor(tensor_tag, way_begin, way_end);
-        if (set.find(d.tag, way_begin, way_end) >= 0) return;
+        if (set.find(d.tag) >= 0) return;
 
         int victim = set.pick_victim(cfg_.policy, rng_, way_begin, way_end);
         CacheLine& line = set.at(victim);
@@ -492,12 +505,13 @@ private:
         ++clock_;
         ++stats_.prefetches_issued;
         stats_.dram_bytes_read += cfg_.line_size;
-        account_memory_stall(transfer_bytes, 0);
+        const uint64_t transfer_end = reserve_dram_transfer(
+            transfer_bytes, issue_cycle);
+        line.ready_cycle = checked_add(transfer_end, cfg_.miss_penalty_cycles);
         line.tag = d.tag;
         line.valid = true;
         line.dirty = false;
         line.prefetched = true;
-        line.prefetched_at_cycle = stats_.total_cycles;
         line.lru_counter = clock_;
         line.fifo_stamp = clock_;
     }
@@ -516,7 +530,7 @@ private:
         bool hit_in_fa = shadow_fa_.access(d.block_addr);
         bool first_time_seen = seen_blocks_.insert(d.block_addr).second;
 
-        int way = set.find(d.tag, way_begin, way_end);
+        int way = set.find(d.tag);
 
         // ---- HIT ----
         if (way >= 0) {
@@ -524,10 +538,21 @@ private:
             ln.lru_counter = clock_;
             if (ln.prefetched) {
                 ++stats_.prefetches_useful;
-                stats_.prefetch_lead_cycles = checked_add(
-                    stats_.prefetch_lead_cycles,
-                    stats_.total_cycles - ln.prefetched_at_cycle);
+                if (stats_.total_cycles < ln.ready_cycle) {
+                    const uint64_t lateness = ln.ready_cycle - stats_.total_cycles;
+                    ++stats_.prefetch_late_uses;
+                    stats_.prefetch_lateness_cycles = checked_add(
+                        stats_.prefetch_lateness_cycles, lateness);
+                    stats_.memory_stall_cycles = checked_add(
+                        stats_.memory_stall_cycles, lateness);
+                    stats_.total_cycles = checked_add(stats_.total_cycles, lateness);
+                } else {
+                    stats_.prefetch_lead_cycles = checked_add(
+                        stats_.prefetch_lead_cycles,
+                        stats_.total_cycles - ln.ready_cycle);
+                }
                 ln.prefetched = false;
+                ln.ready_cycle = 0;
             }
             if (is_write) {
                 ln.dirty = true;
@@ -568,7 +593,7 @@ private:
         ln.valid = true;
         ln.dirty = is_write;
         ln.prefetched = false;
-        ln.prefetched_at_cycle = 0;
+        ln.ready_cycle = 0;
         ln.lru_counter = clock_;
         ln.fifo_stamp = clock_;
         account_memory_stall(transfer_bytes, cfg_.miss_penalty_cycles);
@@ -599,20 +624,25 @@ private:
         return value + increment;
     }
 
-    void account_memory_stall(uint64_t bytes, uint64_t latency_cycles) {
-        const uint64_t request_cycle = stats_.total_cycles;
+    uint64_t reserve_dram_transfer(uint64_t bytes, uint64_t request_cycle) {
         const uint64_t queue_start = dram_available_cycle_ > request_cycle
             ? dram_available_cycle_
             : request_cycle;
         const uint64_t bandwidth = cfg_.dram_bandwidth_bytes_per_cycle;
         const uint64_t transfer_cycles = bytes / bandwidth + (bytes % bandwidth != 0);
         const uint64_t transfer_end = checked_add(queue_start, transfer_cycles);
+        dram_available_cycle_ = transfer_end;
+        return transfer_end;
+    }
+
+    void account_memory_stall(uint64_t bytes, uint64_t latency_cycles) {
+        const uint64_t request_cycle = stats_.total_cycles;
+        const uint64_t transfer_end = reserve_dram_transfer(bytes, request_cycle);
         const uint64_t completion_cycle = checked_add(transfer_end, latency_cycles);
 
         stats_.memory_stall_cycles = checked_add(
             stats_.memory_stall_cycles, completion_cycle - request_cycle);
         stats_.total_cycles = completion_cycle;
-        dram_available_cycle_ = transfer_end;
     }
 
     CacheConfig cfg_;
