@@ -27,6 +27,14 @@ TEST(CacheTest, ConfigAndDecode) {
     ASSERT_EQ(fa.index_bits, 0U);
     ASSERT_EQ(fa.offset_bits, 6U);
 
+    CacheConfig invalid_timing;
+    invalid_timing.hit_latency_cycles = 0;
+    ASSERT_TRUE(!invalid_timing.finalize());
+
+    CacheConfig invalid_bandwidth;
+    invalid_bandwidth.dram_bandwidth_bytes_per_cycle = 0;
+    ASSERT_TRUE(!invalid_bandwidth.finalize());
+
     DecodedAddress d = decode(0x123456789ABCDEF0ULL, fa);
     ASSERT_EQ(d.offset, 0x30ULL);
     ASSERT_EQ(d.index, 0ULL);
@@ -121,6 +129,28 @@ TEST(CacheTest, WritebackAndFlush) {
     // Second flush should be a no-op since lines are now clean
     cache.flush();
     ASSERT_EQ(cache.stats().flushed_dirty_lines, 1ULL);
+}
+
+TEST(CacheTest, CycleAccounting) {
+    CacheConfig cfg;
+    cfg.cache_size = 128;
+    cfg.line_size = 64;
+    cfg.associativity = 2;
+    cfg.hit_latency_cycles = 2;
+    cfg.miss_penalty_cycles = 10;
+    cfg.dram_bandwidth_bytes_per_cycle = 16;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_TRUE(!cache.access(0x00, 4, false)); // 2 hit + 10 miss + 4 transfer
+    ASSERT_TRUE(cache.access(0x04, 4, false));  // 2 hit
+    ASSERT_TRUE(!cache.access(0x40, 4, true));  // 2 hit + 10 miss + 4 transfer
+    cache.flush();                              // 10 miss + 4 transfer
+
+    ASSERT_EQ(cache.stats().total_cycles, 48ULL);
+    ASSERT_EQ(cache.stats().memory_stall_cycles, 42ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_read, 128ULL);
+    ASSERT_EQ(cache.stats().dram_bytes_written, 64ULL);
 }
 
 // 4. Multi-Byte Unaligned / Line-Crossing Accesses

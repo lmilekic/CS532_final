@@ -30,7 +30,9 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                   << "  \"dirty_evictions\": " << s.dirty_evictions << ",\n"
                   << "  \"flushed_dirty_lines\": " << s.flushed_dirty_lines << ",\n"
                   << "  \"dram_bytes_read\": " << s.dram_bytes_read << ",\n"
-                  << "  \"dram_bytes_written\": " << s.dram_bytes_written << "\n"
+                  << "  \"dram_bytes_written\": " << s.dram_bytes_written << ",\n"
+                  << "  \"total_cycles\": " << s.total_cycles << ",\n"
+                  << "  \"memory_stall_cycles\": " << s.memory_stall_cycles << "\n"
                   << "}\n";
     } else if (cfg.out_fmt == OutputFormat::CSV) {
         if (cfg.csv_header) {
@@ -39,7 +41,7 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                       << "read_hits,write_hits,read_misses,write_misses,line_hit_rate,"
                       << "compulsory_misses,conflict_misses,capacity_misses,"
                       << "clean_evictions,dirty_evictions,flushed_dirty_lines,"
-                      << "dram_bytes_read,dram_bytes_written\n";
+                      << "dram_bytes_read,dram_bytes_written,total_cycles,memory_stall_cycles\n";
         }
         std::cout << std::fixed << std::setprecision(6)
                   << csv_escape(cfg.trace_path) << "," << cfg.cache_size << "," << cfg.line_size << ","
@@ -50,7 +52,8 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                   << s.write_misses << "," << s.line_hit_rate() << ","
                   << s.compulsory_misses << "," << s.conflict_misses << "," << s.capacity_misses << ","
                   << s.clean_evictions << "," << s.dirty_evictions << "," << s.flushed_dirty_lines << ","
-                  << s.dram_bytes_read << "," << s.dram_bytes_written << "\n";
+                  << s.dram_bytes_read << "," << s.dram_bytes_written << ","
+                  << s.total_cycles << "," << s.memory_stall_cycles << "\n";
     } else {
         std::cout << std::fixed << std::setprecision(2)
                   << "Config: " << cfg.cache_size << "B, " << cfg.line_size << "B line, "
@@ -70,7 +73,9 @@ inline void print_results(const CacheConfig& cfg, const Stats& s) {
                   << ", dirty=" << s.dirty_evictions
                   << ", end-flushed=" << s.flushed_dirty_lines << "\n"
                   << "DRAM Traffic: read=" << s.dram_bytes_read << " B"
-                  << ", written=" << s.dram_bytes_written << " B\n";
+                  << ", written=" << s.dram_bytes_written << " B\n"
+                  << "Timing: total=" << s.total_cycles << " cycles"
+                  << ", memory stall=" << s.memory_stall_cycles << " cycles\n";
     }
 }
 
@@ -82,6 +87,9 @@ inline void print_usage(const char* prog) {
               << "  --size <bytes>       Total cache size in bytes (default: 32768)\n"
               << "  --line <bytes>       Cache line size in bytes (default: 64)\n"
               << "  --assoc <ways>       Set associativity (default: 8)\n"
+              << "  --hit-latency <cycles>    Cache hit latency (default: 1)\n"
+              << "  --miss-penalty <cycles>   DRAM miss latency (default: 100)\n"
+              << "  --dram-bandwidth <B/cycle> DRAM bandwidth cap (default: 16)\n"
               << "  --policy <name>      Replacement policy: lru | fifo | random (default: lru)\n"
               << "  --flush              Flush remaining dirty lines to DRAM at end of simulation\n"
               << "  --json               Output stats in JSON format\n"
@@ -89,6 +97,20 @@ inline void print_usage(const char* prog) {
               << "  --no-header          Omit CSV header row\n"
               << "  --dump <N>           Print first N decoded trace entries to stderr for verification\n"
               << "  --help               Show this help message\n";
+}
+
+inline bool parse_uint64_argument(const char* value, uint64_t& result) {
+    if (value == nullptr || *value == '\0') return false;
+    for (const char* digit = value; *digit != '\0'; ++digit) {
+        if (*digit < '0' || *digit > '9') return false;
+    }
+
+    try {
+        result = std::stoull(value);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
 }
 
 inline bool parse_args(int argc, char* argv[], CacheConfig& cfg) {
@@ -120,6 +142,23 @@ inline bool parse_args(int argc, char* argv[], CacheConfig& cfg) {
                 cfg.associativity = static_cast<uint32_t>(assoc);
             } catch (const std::exception&) {
                 std::cerr << "Error: Invalid associativity '" << argv[i] << "'\n";
+                return false;
+            }
+        } else if (arg == "--hit-latency" && i + 1 < argc) {
+            if (!parse_uint64_argument(argv[++i], cfg.hit_latency_cycles) ||
+                cfg.hit_latency_cycles == 0) {
+                std::cerr << "Error: Hit latency must be a positive integer.\n";
+                return false;
+            }
+        } else if (arg == "--miss-penalty" && i + 1 < argc) {
+            if (!parse_uint64_argument(argv[++i], cfg.miss_penalty_cycles)) {
+                std::cerr << "Error: Miss penalty must be a non-negative integer.\n";
+                return false;
+            }
+        } else if (arg == "--dram-bandwidth" && i + 1 < argc) {
+            if (!parse_uint64_argument(argv[++i], cfg.dram_bandwidth_bytes_per_cycle) ||
+                cfg.dram_bandwidth_bytes_per_cycle == 0) {
+                std::cerr << "Error: DRAM bandwidth must be a positive integer in bytes/cycle.\n";
                 return false;
             }
         } else if (arg == "--policy" && i + 1 < argc) {
@@ -166,7 +205,7 @@ int main(int argc, char* argv[]) {
     }
 
     if (!cfg.finalize()) {
-        std::cerr << "Error: Invalid cache geometry (must be powers of two, cache_size % (line_size * assoc) == 0).\n";
+        std::cerr << "Error: Invalid cache geometry or timing configuration.\n";
         return 1;
     }
 
@@ -182,31 +221,36 @@ int main(int argc, char* argv[]) {
     std::vector<TraceEntry> buffer(CHUNK_SIZE);
     uint64_t entries_seen = 0;
 
-    while (infile) {
-        infile.read(reinterpret_cast<char*>(buffer.data()), buffer.size() * sizeof(TraceEntry));
-        std::streamsize bytes_read = infile.gcount();
-        size_t num_entries = static_cast<size_t>(bytes_read) / sizeof(TraceEntry);
+    try {
+        while (infile) {
+            infile.read(reinterpret_cast<char*>(buffer.data()), buffer.size() * sizeof(TraceEntry));
+            std::streamsize bytes_read = infile.gcount();
+            size_t num_entries = static_cast<size_t>(bytes_read) / sizeof(TraceEntry);
 
-        for (size_t i = 0; i < num_entries; ++i) {
-            const TraceEntry& entry = buffer[i];
-            bool is_write = (entry.op == 1 || entry.op == 'W' || entry.op == 'w');
+            for (size_t i = 0; i < num_entries; ++i) {
+                const TraceEntry& entry = buffer[i];
+                bool is_write = (entry.op == 1 || entry.op == 'W' || entry.op == 'w');
 
-            if (entries_seen < cfg.dump_entries) {
-                std::cerr << "[entry " << entries_seen << "] "
-                          << (is_write ? "W" : "R")
-                          << " addr=0x" << std::hex << entry.address << std::dec
-                          << " size=" << entry.size
-                          << " core=" << static_cast<int>(entry.core_id)
-                          << " tag=" << entry.tensor_tag << "\n";
+                if (entries_seen < cfg.dump_entries) {
+                    std::cerr << "[entry " << entries_seen << "] "
+                              << (is_write ? "W" : "R")
+                              << " addr=0x" << std::hex << entry.address << std::dec
+                              << " size=" << entry.size
+                              << " core=" << static_cast<int>(entry.core_id)
+                              << " tag=" << entry.tensor_tag << "\n";
+                }
+                ++entries_seen;
+
+                cache.access(entry.address, entry.size, is_write);
             }
-            ++entries_seen;
-
-            cache.access(entry.address, entry.size, is_write);
         }
-    }
 
-    if (cfg.flush_at_end) {
-        cache.flush();
+        if (cfg.flush_at_end) {
+            cache.flush();
+        }
+    } catch (const std::overflow_error& error) {
+        std::cerr << "Error: " << error.what() << "\n";
+        return 1;
     }
 
     print_results(cfg, cache.stats());

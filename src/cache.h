@@ -9,6 +9,7 @@
 #include <iostream>
 #include <list>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -76,6 +77,9 @@ struct CacheConfig {
     uint64_t cache_size = 32768;
     uint64_t line_size = 64;
     uint32_t associativity = 8;
+    uint64_t hit_latency_cycles = 1;
+    uint64_t miss_penalty_cycles = 100;
+    uint64_t dram_bandwidth_bytes_per_cycle = 16;
     ReplPolicy policy = ReplPolicy::LRU;
     bool flush_at_end = false;
 
@@ -100,6 +104,7 @@ struct CacheConfig {
             associativity == 0 || !is_power_of_two(associativity)) {
             return false;
         }
+        if (hit_latency_cycles == 0 || dram_bandwidth_bytes_per_cycle == 0) return false;
         if (line_size > std::numeric_limits<uint64_t>::max() / associativity) return false;
         uint64_t set_lines = line_size * associativity;
         if (cache_size < set_lines || cache_size % set_lines != 0) return false;
@@ -181,6 +186,8 @@ struct Stats {
     uint64_t flushed_dirty_lines = 0;
     uint64_t dram_bytes_read = 0;
     uint64_t dram_bytes_written = 0;
+    uint64_t total_cycles = 0;
+    uint64_t memory_stall_cycles = 0;
 
     // Hit rate across individual cache-line accesses.
     double line_hit_rate() const {
@@ -283,6 +290,7 @@ public:
                 if (ln.valid && ln.dirty) {
                     ++stats_.flushed_dirty_lines;
                     stats_.dram_bytes_written += cfg_.line_size;
+                    account_memory_stall(cfg_.line_size, cfg_.miss_penalty_cycles);
                     ln.dirty = false;
                 }
             }
@@ -295,6 +303,7 @@ private:
     bool access_single_line(uint64_t line_aligned_addr, bool is_write) {
         ++clock_;
         ++stats_.line_accesses;
+        stats_.total_cycles = checked_cycle_add(stats_.total_cycles, cfg_.hit_latency_cycles);
 
         DecodedAddress d = decode(line_aligned_addr, cfg_);
         CacheSet& set = sets_[d.index];
@@ -330,11 +339,13 @@ private:
 
         int victim = set.pick_victim(cfg_.policy, rng_);
         CacheLine& ln = set.at(victim);
+        uint64_t transfer_bytes = cfg_.line_size;
 
         if (ln.valid) {
             if (ln.dirty) {
                 ++stats_.dirty_evictions;
                 stats_.dram_bytes_written += cfg_.line_size;
+                transfer_bytes = checked_cycle_add(transfer_bytes, cfg_.line_size);
             } else {
                 ++stats_.clean_evictions;
             }
@@ -346,7 +357,31 @@ private:
         ln.dirty = is_write;
         ln.lru_counter = clock_;
         ln.fifo_stamp = clock_;
+        account_memory_stall(transfer_bytes, cfg_.miss_penalty_cycles);
         return false;
+    }
+
+    static uint64_t checked_cycle_add(uint64_t value, uint64_t increment) {
+        if (increment > std::numeric_limits<uint64_t>::max() - value) {
+            throw std::overflow_error("simulated cycle count overflow");
+        }
+        return value + increment;
+    }
+
+    void account_memory_stall(uint64_t bytes, uint64_t latency_cycles) {
+        const uint64_t request_cycle = stats_.total_cycles;
+        const uint64_t queue_start = dram_available_cycle_ > request_cycle
+            ? dram_available_cycle_
+            : request_cycle;
+        const uint64_t bandwidth = cfg_.dram_bandwidth_bytes_per_cycle;
+        const uint64_t transfer_cycles = bytes / bandwidth + (bytes % bandwidth != 0);
+        const uint64_t transfer_end = checked_cycle_add(queue_start, transfer_cycles);
+        const uint64_t completion_cycle = checked_cycle_add(transfer_end, latency_cycles);
+
+        stats_.memory_stall_cycles = checked_cycle_add(
+            stats_.memory_stall_cycles, completion_cycle - request_cycle);
+        stats_.total_cycles = completion_cycle;
+        dram_available_cycle_ = transfer_end;
     }
 
     CacheConfig cfg_;
@@ -355,6 +390,7 @@ private:
     std::unordered_set<uint64_t> seen_blocks_;
     std::mt19937_64 rng_;
     uint64_t clock_ = 0;
+    uint64_t dram_available_cycle_ = 0;
     Stats stats_;
 };
 

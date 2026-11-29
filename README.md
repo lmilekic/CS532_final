@@ -105,7 +105,9 @@ build/cache_sim --trace output/traces/gemm_32_ijk_row_major_fp32.bin --size 2048
 build/cache_sim --help
 ```
 
-Options: `--size`, `--line`, `--assoc` (cache geometry, in bytes and ways), `--policy lru|fifo|random`, `--flush` (count dirty lines written back at the end), `--json` / `--csv` / `--no-header` (output format), and `--dump N` (print the first N decoded records, useful for checking a trace).
+Options: `--size`, `--line`, `--assoc` (cache geometry, in bytes and ways), `--hit-latency`, `--miss-penalty`, `--dram-bandwidth` (bytes/cycle), `--policy lru|fifo|random`, `--flush`, `--json` / `--csv` / `--no-header` (output format), and `--dump N`.
+
+The cycle model charges each cache-line lookup its hit latency (default 1 cycle). A miss adds the configured miss penalty (default 100 cycles) and serialized DRAM transfer time, calculated as `ceil(transferred bytes / bandwidth)` (default 16 bytes/cycle); dirty writebacks and end-of-run flushes also consume bandwidth. `total_cycles` includes lookup and memory cycles; `memory_stall_cycles` includes miss penalty, queue wait and transfer time, but excludes hit lookup latency. This is a single-issue trace model with no overlap from computation or multiple outstanding demand accesses.
 
 ### Trace format
 
