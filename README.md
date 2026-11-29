@@ -7,9 +7,8 @@ Memory behavior of ML kernels: how GEMM loop order, data layout, precision and t
 
 ## Prerequisites
 
-macOS or Linux, with:
-
-- **A C++17 compiler and `make`.** On macOS, run `xcode-select --install`. On Debian/Ubuntu, run `sudo apt install build-essential`.
+- **CMake 3.20+ and a C++17 compiler** for building the simulator and running C++ tests. CMake fetches GoogleTest from GitHub during the first configure/build, so that step needs network access.
+- **`make` and Bash** for the convenience commands and full pipeline. On macOS, run `xcode-select --install`. On Debian/Ubuntu, run `sudo apt install build-essential cmake`.
 - **Python 3.11 or newer**, or [uv](https://docs.astral.sh/uv/) (recommended). uv downloads Python 3.11 for you. On macOS, the built-in `python3` is usually 3.9, which is too old.
 
 ## Setup (one time)
@@ -21,6 +20,16 @@ make setup
 ```
 
 `make setup` creates a `.venv/` virtual environment and installs `requirements.txt`. It uses uv if installed; otherwise it looks for Python 3.11+ on your PATH. To choose an interpreter explicitly, run `PYTHON=python3.12 make setup`.
+
+The C++ build and tests can also be run directly with CMake, including on Windows:
+
+```sh
+cmake -S . -B build
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+The full pipeline and Python setup scripts use Bash and `.venv/bin/python`, so those convenience scripts currently target macOS/Linux.
 
 ## Run the full pipeline
 

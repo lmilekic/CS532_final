@@ -1,30 +1,25 @@
-CXX      ?= c++
-CXXFLAGS ?= -std=c++17 -O2 -Wall -Wextra
-BUILD    := build
+.DEFAULT_GOAL := all
 
-SIM  := $(BUILD)/cache_sim
-TEST := $(BUILD)/test_cache
+CMAKE ?= cmake
+BUILD := build
+CMAKE_CACHE := $(BUILD)/CMakeCache.txt
 
 .PHONY: all setup test traces notebook pipeline clean
 
-all: $(SIM)
+all: $(CMAKE_CACHE)
+	$(CMAKE) --build $(BUILD) --target cache_sim
 
-$(SIM): src/cache.cpp src/cache.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ src/cache.cpp
-
-$(TEST): tests/test_cache.cpp src/cache.h | $(BUILD)
-	$(CXX) $(CXXFLAGS) -o $@ tests/test_cache.cpp
-
-$(BUILD):
-	mkdir -p $@
+$(CMAKE_CACHE): CMakeLists.txt src/cache.cpp src/cache.h tests/test_cache.cpp
+	$(CMAKE) -S . -B $(BUILD) -DBUILD_TESTING=ON
 
 # One-time: create .venv (Python 3.11+) and install requirements.txt
 setup:
 	./scripts/setup.sh
 
 # Run the C++ unit tests
-test: $(TEST)
-	./$(TEST)
+test: $(CMAKE_CACHE)
+	$(CMAKE) --build $(BUILD) --target test_cache
+	ctest --test-dir $(BUILD) --output-on-failure
 
 # Stage 1: run trace_gen.py to (re)generate output/traces/*.bin
 traces:
@@ -41,4 +36,4 @@ pipeline:
 	./scripts/run_pipeline.sh
 
 clean:
-	rm -rf $(BUILD)
+	$(CMAKE) -E rm -rf $(BUILD)

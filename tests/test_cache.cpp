@@ -1,34 +1,12 @@
 #include "../src/cache.h"
-#include <cassert>
 #include <cstdio>
 #include <fstream>
-#include <iostream>
+#include <gtest/gtest.h>
 #include <string>
-#include <vector>
-
-// Lightweight test assertion macro with line numbers
-#define ASSERT_EQ(actual, expected)                                                      \
-    do {                                                                                 \
-        auto _a = (actual);                                                              \
-        auto _e = (expected);                                                            \
-        if (_a != _e) {                                                                  \
-            std::cerr << "[FAIL] " << __func__ << ":" << __LINE__ << " -> Expected "     \
-                      << _e << ", got " << _a << "\n";                                   \
-            std::exit(1);                                                                \
-        }                                                                                \
-    } while (0)
-
-#define ASSERT_TRUE(cond)                                                                \
-    do {                                                                                 \
-        if (!(cond)) {                                                                   \
-            std::cerr << "[FAIL] " << __func__ << ":" << __LINE__ << " -> Condition '"   \
-                      << #cond << "' failed\n";                                          \
-            std::exit(1);                                                                \
-        }                                                                                \
-    } while (0)
+#include <utility>
 
 // 1. Config & Bitmask Edge Cases
-void test_config_and_decode() {
+TEST(CacheTest, ConfigAndDecode) {
     CacheConfig bad1;
     bad1.cache_size = 300; // Not power of two
     ASSERT_TRUE(!bad1.finalize());
@@ -60,7 +38,7 @@ void test_config_and_decode() {
     ASSERT_EQ(make_mask(6), 0x3FULL);
 }
 
-void test_output_path_escaping() {
+TEST(CacheTest, OutputPathEscaping) {
     ASSERT_EQ(json_escape("a\"b\\c\n\t"), "a\\\"b\\\\c\\n\\t");
     ASSERT_EQ(json_escape(std::string("x") + char(1) + "y"), "x\\u0001y");
     ASSERT_EQ(csv_escape("a,b\"c"), "\"a,b\"\"c\"");
@@ -68,7 +46,7 @@ void test_output_path_escaping() {
 }
 
 // 2. Replacement Policies: LRU vs. FIFO
-void test_replacement_policies() {
+TEST(CacheTest, ReplacementPolicies) {
     // 128B cache, 64B line, 2-way => 1 set (2 ways total)
     auto run_policy = [](ReplPolicy pol) {
         CacheConfig cfg;
@@ -76,7 +54,7 @@ void test_replacement_policies() {
         cfg.line_size = 64;
         cfg.associativity = 2;
         cfg.policy = pol;
-        ASSERT_TRUE(cfg.finalize());
+        EXPECT_TRUE(cfg.finalize());
 
         Cache cache(cfg);
         cache.access(0x00, 4, false); // Miss: insert A (lru=1, fifo=1)
@@ -106,7 +84,7 @@ void test_replacement_policies() {
 }
 
 // 3. Write-Back, Write-Allocate, and Flush
-void test_writeback_and_flush() {
+TEST(CacheTest, WritebackAndFlush) {
     // 64B cache, 64B line, 1-way => 1 set, 1 line total
     CacheConfig cfg;
     cfg.cache_size = 64;
@@ -146,7 +124,7 @@ void test_writeback_and_flush() {
 }
 
 // 4. Multi-Byte Unaligned / Line-Crossing Accesses
-void test_line_crossing_splits() {
+TEST(CacheTest, LineCrossingSplits) {
     CacheConfig cfg;
     cfg.cache_size = 256;
     cfg.line_size = 64;
@@ -176,7 +154,7 @@ void test_line_crossing_splits() {
 }
 
 // 5. 3C Miss Classification (Compulsory, Conflict, Capacity)
-void test_3c_classification() {
+TEST(CacheTest, Classification3C) {
     // 256B cache, 64B line, 2-way => 2 sets (4 lines total)
     // Set 0 maps addresses with bit 6 == 0 (0x000, 0x080, 0x100, 0x180, 0x200)
     CacheConfig cfg;
@@ -212,16 +190,16 @@ void test_3c_classification() {
 }
 
 // 6. 16-Byte Binary Trace Struct & File Ingestion
-void test_binary_trace_ingestion() {
+TEST(CacheTest, BinaryTraceIngestion) {
     ASSERT_EQ(sizeof(TraceEntry), 16ULL);
 
     const std::string tmp_file = "ut_temp_trace.bin";
     {
         std::ofstream out(tmp_file, std::ios::binary);
         TraceEntry entries[3] = {
-            {0, 0, 0, 4, 0x10000000ULL}, // Read  A[0]
-            {0, 0, 0, 4, 0x10000004ULL}, // Read  A[1] (same 64B line -> hit)
-            {64, 1, 0, 4, 0x30000000ULL}, // Write C[0] (write miss)
+            {0x100000000ULL, 0, 0, 4, 1}, // Read  A[0]
+            {0x100000004ULL, 0, 0, 4, 1}, // Read  A[1] (same 64B line -> hit)
+            {0x300000000ULL, 1, 0, 4, 3}, // Write C[0] (write miss)
         };
         out.write(reinterpret_cast<const char*>(entries), sizeof(entries));
     }
@@ -248,7 +226,7 @@ void test_binary_trace_ingestion() {
     ASSERT_EQ(cache.stats().compulsory_misses, 2ULL);
 }
 
-void test_direct_mapped_conflicts() {
+TEST(CacheTest, DirectMappedConflicts) {
     CacheConfig cfg;
     cfg.cache_size = 128;
     cfg.line_size = 64;
@@ -267,7 +245,27 @@ void test_direct_mapped_conflicts() {
     ASSERT_EQ(cache.stats().conflict_misses, 1ULL);
 }
 
-void test_zero_size_access() {
+TEST(CacheTest, MultiSetIsolation) {
+    CacheConfig cfg;
+    cfg.cache_size = 128;
+    cfg.line_size = 64;
+    cfg.associativity = 1;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+
+    ASSERT_TRUE(!cache.access(0x00, 4, false)); // Set 0
+    ASSERT_TRUE(!cache.access(0x40, 4, false)); // Set 1
+    ASSERT_TRUE(!cache.access(0x80, 4, false)); // Evicts 0x00 from Set 0
+
+    ASSERT_TRUE(cache.access(0x40, 4, false));  // Set 1 is unaffected
+    ASSERT_TRUE(!cache.access(0x00, 4, false)); // Set 0 was evicted
+
+    ASSERT_EQ(cache.stats().read_misses, 4ULL);
+    ASSERT_EQ(cache.stats().read_hits, 1ULL);
+}
+
+TEST(CacheTest, ZeroSizeAccess) {
     CacheConfig cfg;
     cfg.cache_size = 128;
     cfg.line_size = 64;
@@ -285,7 +283,7 @@ void test_zero_size_access() {
     ASSERT_EQ(cache.stats().read_hits, 1ULL);
 }
 
-void test_cache_line_boundaries() {
+TEST(CacheTest, CacheLineBoundaries) {
     CacheConfig cfg;
     cfg.cache_size = 256;
     cfg.line_size = 64;
@@ -309,7 +307,7 @@ void test_cache_line_boundaries() {
     ASSERT_EQ(cache.stats().split_accesses, 0ULL);
 }
 
-void test_multi_line_all_misses() {
+TEST(CacheTest, MultiLineAllMisses) {
     CacheConfig cfg;
     cfg.cache_size = 256;
     cfg.line_size = 64;
@@ -327,7 +325,7 @@ void test_multi_line_all_misses() {
     ASSERT_EQ(cache.stats().dram_bytes_read, 128ULL);
 }
 
-void test_read_write_interactions() {
+TEST(CacheTest, ReadWriteInteractions) {
     CacheConfig cfg;
     cfg.cache_size = 128;
     cfg.line_size = 64;
@@ -360,7 +358,7 @@ void test_read_write_interactions() {
     ASSERT_EQ(cache.stats().dram_bytes_written, 64ULL);
 }
 
-void test_clean_eviction() {
+TEST(CacheTest, CleanEviction) {
     CacheConfig cfg;
     cfg.cache_size = 64;
     cfg.line_size = 64;
@@ -378,7 +376,7 @@ void test_clean_eviction() {
     ASSERT_EQ(cache.stats().dram_bytes_read, 128ULL);
 }
 
-void test_multiple_dirty_lines_flush() {
+TEST(CacheTest, MultipleDirtyLinesFlush) {
     CacheConfig cfg;
     cfg.cache_size = 256;
     cfg.line_size = 64;
@@ -403,7 +401,7 @@ void test_multiple_dirty_lines_flush() {
     ASSERT_EQ(cache.stats().dram_bytes_written, 192ULL);
 }
 
-void test_fifo_repeated_hits() {
+TEST(CacheTest, FifoRepeatedHits) {
     CacheConfig cfg;
     cfg.cache_size = 128;
     cfg.line_size = 64;
@@ -426,7 +424,7 @@ void test_fifo_repeated_hits() {
     ASSERT_TRUE(!cache.access(0x00, 4, false));
 }
 
-void test_fully_associative_behavior() {
+TEST(CacheTest, FullyAssociativeBehavior) {
     CacheConfig cfg;
     cfg.cache_size = 256;
     cfg.line_size = 64;
@@ -450,7 +448,7 @@ void test_fully_associative_behavior() {
     ASSERT_EQ(cache.stats().read_hits, 4ULL);
 }
 
-void test_max_address() {
+TEST(CacheTest, MaxAddress) {
     CacheConfig cfg;
     cfg.cache_size = 128;
     cfg.line_size = 64;
@@ -468,7 +466,7 @@ void test_max_address() {
     ASSERT_EQ(cache.stats().read_hits, 1ULL);
 }
 
-void test_large_access() {
+TEST(CacheTest, LargeAccess) {
     CacheConfig cfg;
     cfg.cache_size = 4096;
     cfg.line_size = 64;
@@ -485,7 +483,7 @@ void test_large_access() {
     ASSERT_EQ(cache.stats().dram_bytes_read, 256ULL);
 }
 
-void test_statistics_invariants() {
+TEST(CacheTest, StatisticsInvariants) {
     CacheConfig cfg;
     cfg.cache_size = 256;
     cfg.line_size = 64;
@@ -516,7 +514,7 @@ void test_statistics_invariants() {
     );
 }
 
-void test_random_reproducibility() {
+TEST(CacheTest, RandomReproducibility) {
     CacheConfig cfg;
     cfg.cache_size = 128;
     cfg.line_size = 64;
@@ -540,30 +538,4 @@ void test_random_reproducibility() {
     ASSERT_EQ(a.stats().read_hits, b.stats().read_hits);
     ASSERT_EQ(a.stats().read_misses, b.stats().read_misses);
     ASSERT_EQ(a.stats().clean_evictions, b.stats().clean_evictions);
-}
-
-int main() {
-    test_config_and_decode();
-    test_output_path_escaping();
-    test_replacement_policies();
-    test_writeback_and_flush();
-    test_line_crossing_splits();
-    test_3c_classification();
-    test_binary_trace_ingestion();
-    test_direct_mapped_conflicts();
-    test_zero_size_access();
-    test_cache_line_boundaries();
-    test_multi_line_all_misses();
-    test_read_write_interactions();
-    test_clean_eviction();
-    test_multiple_dirty_lines_flush();
-    test_fifo_repeated_hits();
-    test_fully_associative_behavior();
-    test_max_address();
-    test_large_access();
-    test_statistics_invariants();
-    test_random_reproducibility();
-
-    std::cout << "All 20 cache unit tests passed!\n";
-    return 0;
 }
