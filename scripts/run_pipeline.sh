@@ -4,14 +4,16 @@
 #   2. Build and unit-test the Stage 2 cache simulator
 #   3. Run every trace through the simulator for each cache size
 #   4. Collect all results into output/results.csv
+#   5. Run report.py: tables + charts in a timestamped output/reports/ directory
 set -euo pipefail
 
 usage() {
     cat <<'EOF'
-Usage: scripts/run_pipeline.sh [--skip-traces | --traces-only] [--help]
+Usage: scripts/run_pipeline.sh [--skip-traces | --traces-only] [--no-report] [--help]
 
   --skip-traces     Reuse existing traces in output/traces/ (skip step 1)
   --traces-only     Only regenerate traces (step 1)
+  --no-report       Don't generate a report from the results
   --help            Show this message
 
 Environment:
@@ -19,17 +21,20 @@ Environment:
   SIM_ARGS     Extra simulator options, e.g. "--assoc 4 --policy fifo --flush"
   TRACE_ARGS   Extra trace_gen.py options, e.g. "--sizes 32 64"
   RESULTS_FILE CSV output path (default: "output/results.csv")
+  REPORT_LABEL Suffix for the report directory name, e.g. "assoc4"
 
-trace_gen.py always runs with .venv/bin/python (create it with 'make setup').
+trace_gen.py and report.py always run with .venv/bin/python (create it with 'make setup').
 EOF
 }
 
 run_traces=1
 run_sim=1
+run_report=1
 for arg in "$@"; do
     case "$arg" in
         --skip-traces)   run_traces=0 ;;
         --traces-only)   run_sim=0 ;;
+        --no-report)     run_report=0 ;;
         -h|--help)       usage; exit 0 ;;
         *) echo "Error: unknown option '$arg'" >&2; usage >&2; exit 2 ;;
     esac
@@ -53,6 +58,7 @@ fi
 CACHE_SIZES="${CACHE_SIZES:-512 1024 2048 4096}"
 SIM_ARGS="${SIM_ARGS:-}"
 TRACE_ARGS="${TRACE_ARGS:-}"
+REPORT_LABEL="${REPORT_LABEL:-}"
 
 if (( run_traces )); then
     echo "==> Stage 1: generating traces"
@@ -114,3 +120,17 @@ done
 
 mv "$tmp" "$RESULTS"
 echo "==> Done: $(( $(wc -l < "$RESULTS") - 1 )) result rows written to $RESULTS"
+
+if (( run_report )); then
+    echo "==> Generating report"
+    report_flags=(--results "$RESULTS"
+                  --meta "CACHE_SIZES=$CACHE_SIZES" --meta "SIM_ARGS=$SIM_ARGS")
+    # With --skip-traces, the TRACE_ARGS that made the traces aren't known.
+    if (( run_traces )); then
+        report_flags+=(--meta "TRACE_ARGS=$TRACE_ARGS")
+    else
+        report_flags+=(--meta "TRACE_ARGS=(reused existing traces)")
+    fi
+    [[ -n "$REPORT_LABEL" ]] && report_flags+=(--label "$REPORT_LABEL")
+    "$VENV_PYTHON" report.py "${report_flags[@]}"
+fi

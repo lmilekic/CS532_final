@@ -16,7 +16,7 @@ endif
 CMAKE_CACHE := $(BUILD)/CMakeCache.txt
 export BUILD MAKE
 
-.PHONY: all setup test traces notebook pipeline clean
+.PHONY: all setup test traces notebook pipeline report clean
 
 all: $(CMAKE_CACHE)
 	$(CMAKE) --build "$(BUILD)" --target cache_sim
@@ -46,6 +46,10 @@ notebook:
 # Full pipeline: traces -> simulator -> output/results.csv
 pipeline:
 	bash ./scripts/run_pipeline.sh
+
+# Report on the existing output/results.csv (timestamped dir in output/reports/)
+report:
+	.venv/bin/python report.py
 
 clean:
 	$(CMAKE) -E rm -rf "$(BUILD)"

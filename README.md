@@ -4,6 +4,7 @@ Memory behavior of ML kernels: how GEMM loop order, data layout, precision and t
 
 - **Stage 1** (`trace_gen.py`): generates binary memory-access traces for GEMM variants into `output/traces/`. `Systems_project_Section_1.ipynb` is the exploration notebook behind it; it imports `trace_gen.py` and adds correctness checks, visualizations and experiments.
 - **Stage 2** (`src/`): C++ cache simulator that reads a trace and reports cache behavior, DRAM traffic, cycle estimates, and optional tensor partitioning and stride-prefetch metrics.
+- **Stage 3** (`report.py`): turns the simulator results into tables and charts in a timestamped report directory, compared against the previous run.
 
 ## Prerequisites
 
@@ -56,6 +57,7 @@ This takes well under a minute and:
 2. Builds the simulator and runs its unit tests.
 3. Simulates every trace at cache sizes of 512 B, 1 KB, 2 KB and 4 KB.
 4. Writes all results to **`output/results.csv`**, one row per trace × cache size.
+5. Runs `report.py`, which writes a report to **`output/reports/<timestamp>/`** (also linked as `output/reports/latest`) and prints a hit-rate table, plus what changed since the previous report.
 
 Options (the environment variables also work with `make pipeline`):
 
@@ -65,7 +67,11 @@ TRACE_ARGS="--sizes 32 64" ./scripts/run_pipeline.sh          # matrix sizes to 
 CACHE_SIZES="1024 4096" ./scripts/run_pipeline.sh              # cache sizes in bytes
 ./scripts/run_pipeline.sh --help                             # all options
 SIM_ARGS="--assoc 4 --policy fifo --flush" ./scripts/run_pipeline.sh
+REPORT_LABEL=assoc4 SIM_ARGS="--assoc 4" make pipeline        # tag the report directory
+./scripts/run_pipeline.sh --no-report                        # skip step 5
 ```
+
+To try a change, run `make pipeline`, change one setting or some code, and run it again. The second report's summary starts with what changed: settings and git commit, then hit-rate and DRAM-traffic deltas for every trace × cache size.
 
 Why such small caches? The default matrices are 32×32, so all three together are only 12 KB of fp32. At 8 KB and above, almost every trace shows only compulsory misses, so the default sizes stay at or below 4 KB. With the default 8-way associativity, 512 B is the smallest valid size. To model realistic cache sizes, generate larger matrices with `TRACE_ARGS="--sizes 64 128"`. 64 or 128 is practical. 512 exceeds the generator's 1 GB trace limit and would take hours to generate in Python.
 
@@ -74,7 +80,8 @@ Why such small caches? The default matrices are 32×32, so all three together ar
 | Command | What it does |
 |---|---|
 | `make setup` | Create `.venv` and install Python dependencies (one time) |
-| `make pipeline` | Full end-to-end run: traces → simulator → `output/results.csv` |
+| `make pipeline` | Full end-to-end run: traces → simulator → `output/results.csv` → report |
+| `make report` | Generate a report from the existing `output/results.csv` |
 | `make traces` | Run only `trace_gen.py` (Stage 1) |
 | `make notebook` | Execute the notebook end to end; executed copy saved to `output/` |
 | `make` | Build the simulator (to `build/msys2-<environment>/` in MSYS2) |
@@ -131,6 +138,28 @@ The cycle model charges each cache-line lookup its hit latency (default 1 cycle)
 `--prefetch` enables a stride prefetcher keyed by core and tensor tag. It begins prefetching after observing two consecutive equal nonzero strides; `--prefetch-distance N` changes the lookahead in cache lines and also enables it. Prefetches are ready after their queued DRAM transfer plus the miss penalty. A **useful prefetch** is an issued prefetch whose line is later accessed by demand; it is counted once, even if the line was not ready in time. **Accuracy** is useful prefetches / issued prefetches, so unused or evicted-before-use prefetches lower accuracy. **Coverage** is useful prefetches / (non-bypass demand misses + useful prefetches), where non-bypass demand misses are `read_misses + write_misses - bypass_misses`. **Timeliness** is the mean signed cycle lead at demand use across useful prefetches: demand cycles after readiness are positive (early), and cycles waited for readiness are negative (late). JSON/CSV also report late-use count and accumulated lateness. Pending lines may be evicted before becoming ready; their eventual fills are discarded, but their DRAM traffic remains counted. 3C categories describe observed demand misses under the run's prefetch setting, not a prefetch-independent baseline.
 
 This is a trace-driven cache and memory-system model, not a cycle-accurate CPU simulator. It does not model out-of-order execution, multiple outstanding demand misses, branch prediction, cache coherence, or detailed DRAM bank and row-buffer behavior. Its timing results should therefore be interpreted as estimates under the configured serialized-demand and bandwidth assumptions, not as full-processor execution time.
+
+### Report (Stage 3)
+
+```sh
+.venv/bin/python report.py                                   # reads output/results.csv
+.venv/bin/python report.py --label baseline                  # output/reports/<timestamp>_baseline/
+.venv/bin/python report.py --compare output/reports/<dir>    # compare with a specific report
+.venv/bin/python report.py --no-compare
+.venv/bin/python report.py --help                            # all options
+```
+
+Each report directory contains:
+
+| File | Contents |
+|---|---|
+| `summary.md` | Run settings, changes since the previous report, best and worst traces per cache size, per-experiment tables (loop order, layout, precision, tiling), and a detail table for the largest cache |
+| `charts/*.png` | Hit rate and DRAM traffic vs cache size per experiment, hit-rate heatmap, 3C miss breakdown, and hit-rate change vs the previous report |
+| `metrics.csv` | Every result row plus derived metrics (hit rates, miss shares, DRAM traffic vs the compulsory-only minimum, FLOPs per DRAM byte, AMAT) |
+| `comparison.csv` | Per trace × cache size deltas vs the previous report |
+| `results.csv`, `run_info.json` | The raw simulator output and run settings (git commit, cache geometry, pipeline options), used by later comparisons |
+
+The AMAT column uses a simple model: 1 cycle per hit plus a 100-cycle miss penalty. Change it with `--hit-latency` and `--miss-penalty`.
 
 ### Trace format
 
