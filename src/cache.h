@@ -417,6 +417,7 @@ public:
     }
 
     void flush() {
+        bool wrote_back = false;
         for (auto& set : sets_) {
             for (size_t w = 0; w < set.num_ways(); ++w) {
                 CacheLine& ln = set.at(w);
@@ -424,10 +425,14 @@ public:
                     checked_increment(stats_.flushed_dirty_lines);
                     stats_.dram_bytes_written = checked_add(
                         stats_.dram_bytes_written, cfg_.line_size);
-                    account_memory_stall(cfg_.line_size, cfg_.miss_penalty_cycles);
+                    account_memory_stall(cfg_.line_size, 0);
                     ln.dirty = false;
+                    wrote_back = true;
                 }
             }
+        }
+        if (wrote_back) {
+            account_memory_stall(0, cfg_.miss_penalty_cycles);
         }
     }
 

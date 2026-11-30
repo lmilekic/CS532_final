@@ -1146,6 +1146,33 @@ TEST(CacheTest, MultipleDirtyLinesFlush) {
     ASSERT_EQ(cache.stats().dram_bytes_written, 192ULL);
 }
 
+TEST(CacheTest, FlushChargesMissLatencyOnceForMultipleDirtyLines) {
+    CacheConfig cfg;
+    cfg.cache_size = 256;
+    cfg.line_size = 64;
+    cfg.associativity = 4;
+    cfg.miss_penalty_cycles = 10;
+    cfg.dram_bandwidth_bytes_per_cycle = 16;
+    ASSERT_TRUE(cfg.finalize());
+
+    Cache cache(cfg);
+    ASSERT_FALSE(cache.access(0x00, 4, true));
+    ASSERT_FALSE(cache.access(0x40, 4, true));
+    ASSERT_FALSE(cache.access(0x80, 4, true));
+
+    const uint64_t cycles_before_flush = cache.stats().total_cycles;
+    const uint64_t stalls_before_flush = cache.stats().memory_stall_cycles;
+    cache.flush();
+
+    EXPECT_EQ(cache.stats().total_cycles - cycles_before_flush, 22ULL);
+    EXPECT_EQ(cache.stats().memory_stall_cycles - stalls_before_flush, 22ULL);
+    EXPECT_EQ(cache.stats().dram_bytes_written, 192ULL);
+
+    const uint64_t cycles_after_flush = cache.stats().total_cycles;
+    cache.flush();
+    EXPECT_EQ(cache.stats().total_cycles, cycles_after_flush);
+}
+
 TEST(CacheTest, FifoRepeatedHits) {
     CacheConfig cfg;
     cfg.cache_size = 128;

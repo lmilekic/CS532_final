@@ -22,13 +22,23 @@ make setup
 
 `make setup` creates a `.venv/` virtual environment and installs `requirements.txt`. It uses uv if installed; otherwise it looks for Python 3.11+ on your PATH (or the Windows `py -3` launcher). To choose an interpreter explicitly, run `PYTHON=python3.12 make setup`.
 
-The C++ build and tests can also be run directly with CMake, including on Windows:
+The C++ build and tests can also be run directly with CMake. On Linux, macOS, and WSL:
 
 ```sh
 cmake -S . -B build
 cmake --build build
 ctest --test-dir build --output-on-failure
 ```
+
+On Windows, run from an MSYS2 MinGW terminal and specify its generator:
+
+```sh
+cmake -S . -B build -G "MinGW Makefiles"
+cmake --build build
+ctest --test-dir build --output-on-failure
+```
+
+If a build directory was previously configured with a different generator (for example, `NMake Makefiles`), configure a new build directory; CMake cannot change generators in an existing build tree.
 
 The Makefile pipeline also supports Windows when run from an MSYS2 MinGW terminal (such as UCRT64). It uses a separate `build/msys2-<environment>/` directory and handles the Windows `.venv/Scripts/python.exe` and simulator executable layouts. Linux, macOS, and WSL use CMake's default generator unless `CMAKE_GENERATOR` is set explicitly.
 
@@ -112,7 +122,7 @@ Options: `--size`, `--line`, `--assoc` (cache geometry, in bytes and ways), `--h
 
 Cache geometry requires a power-of-two line size, positive associativity, a capacity divisible by `line_size * associativity`, and a power-of-two set count. Cache capacity and associativity themselves do not need to be powers of two.
 
-The cycle model charges each cache-line lookup its hit latency (default 1 cycle). A demand miss adds the configured miss penalty (default 100 cycles) and serialized DRAM transfer time, calculated as `ceil(transferred bytes / bandwidth)` (default 16 bytes/cycle); dirty writebacks and end-of-run flushes also consume bandwidth. `total_cycles` includes lookup and demand-stall cycles; `memory_stall_cycles` includes demand miss penalty, queue wait, transfer service, and waits for not-ready prefetched lines, but excludes hit lookup latency and overlapped prefetch work. Demand requests are single-issue. A stride prefetch is issued at the lookup that detects it and reserves work on the same serialized DRAM queue. The triggering demand miss reserves its transfer before the prefetch, so the prefetch queues behind that miss; later demand traffic queues behind already-reserved prefetch traffic. Prefetch work overlaps the triggering miss latency rather than adding an immediate stall. A later demand that reaches the prefetched line before it is ready waits for the remaining readiness time. Outstanding prefetches are not drained after the final demand/flush.
+The cycle model charges each cache-line lookup its hit latency (default 1 cycle). A demand miss adds the configured miss penalty (default 100 cycles) and serialized DRAM transfer time, calculated as `ceil(transferred bytes / bandwidth)` (default 16 bytes/cycle); dirty writebacks and end-of-run flushes also consume bandwidth. A `flush()` call charges the miss latency once if it writes any dirty lines, in addition to the transfer service time for each line. `total_cycles` includes lookup and demand-stall cycles; `memory_stall_cycles` includes demand miss penalty, queue wait, transfer service, and waits for not-ready prefetched lines, but excludes hit lookup latency and overlapped prefetch work. Demand requests are single-issue. A stride prefetch is issued at the lookup that detects it and reserves work on the same serialized DRAM queue. The triggering demand miss reserves its transfer before the prefetch, so the prefetch queues behind that miss; later demand traffic queues behind already-reserved prefetch traffic. Prefetch work overlaps the triggering miss latency rather than adding an immediate stall. A later demand that reaches the prefetched line before it is ready waits for the remaining readiness time. Outstanding prefetches are not drained after the final demand/flush.
 
 `--split-buffers` partitions miss allocations between activation tag 1 and weight tag 2; by default each receives half the ways. `--weight-ways N` selects the weight partition size and enables splitting. Activation and weight lookups and prefetch duplicate checks are restricted to their assigned ways, so the same physical address may occupy a line in each partition and a cross-partition access misses independently. Other tags, including tag 0 and output tag 3 when not bypassed, use all ways and can access or evict lines from either partition; use `--bypass-output` to keep streaming output from doing so. Bypassed output accesses count as misses but are excluded from the 3C breakdown and transfer only the requested bytes. Consequently, `read_misses + write_misses - bypass_misses` equals the sum of 3C categories. The 3C classifier uses a unified fully-associative LRU shadow cache with the same total line capacity (`cache_size / line_size`), regardless of whether the simulated cache uses LRU, FIFO, Random, or tensor-way partitioning. Thus, partition-induced misses can be classified as conflict misses. CSV/JSON output includes the active settings, `flush_at_end`, and bypass counters.
 
