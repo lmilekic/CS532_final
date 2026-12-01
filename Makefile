@@ -49,7 +49,7 @@ pipeline:
 
 # Report on the existing output/results.csv (timestamped dir in output/reports/)
 report:
-	.venv/bin/python report.py
+	"$(VENV_PYTHON)" report.py
 
 clean:
 	$(CMAKE) -E rm -rf "$(BUILD)"

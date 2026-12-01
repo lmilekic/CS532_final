@@ -159,7 +159,7 @@ Each report directory contains:
 | `comparison.csv` | Per trace × cache size deltas vs the previous report |
 | `results.csv`, `run_info.json` | The raw simulator output and run settings (git commit, cache geometry, pipeline options), used by later comparisons |
 
-Cycle figures come from the simulator's `total_cycles` and `memory_stall_cycles`, which already include hit latency, miss penalty, DRAM bandwidth, write-backs and late prefetches. To change the timing model, pass the simulator's timing options through `SIM_ARGS`. For results from a simulator without cycle counts, the report leaves out the cycle tables and chart.
+Cycle figures come from the simulator's `total_cycles` and `memory_stall_cycles`, which already include hit latency, miss penalty, DRAM bandwidth, write-backs and late prefetches. To change the timing model, pass the simulator's timing options through `SIM_ARGS`.
 
 ### Trace format
 

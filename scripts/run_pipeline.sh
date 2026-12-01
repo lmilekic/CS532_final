@@ -23,7 +23,7 @@ Environment:
   RESULTS_FILE CSV output path (default: "output/results.csv")
   REPORT_LABEL Suffix for the report directory name, e.g. "assoc4"
 
-trace_gen.py and report.py always run with .venv/bin/python (create it with 'make setup').
+trace_gen.py and report.py always run with the .venv Python (create it with 'make setup').
 EOF
 }
 
@@ -123,6 +123,10 @@ echo "==> Done: $(( $(wc -l < "$RESULTS") - 1 )) result rows written to $RESULTS
 
 if (( run_report )); then
     echo "==> Generating report"
+    if [[ -z "$VENV_PYTHON" ]]; then
+        echo "Error: .venv Python not found. Run 'make setup' first, or pass --no-report." >&2
+        exit 1
+    fi
     report_flags=(--results "$RESULTS"
                   --meta "CACHE_SIZES=$CACHE_SIZES" --meta "SIM_ARGS=$SIM_ARGS")
     # With --skip-traces, the TRACE_ARGS that made the traces aren't known.

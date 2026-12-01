@@ -4,6 +4,7 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import report  # noqa: E402
@@ -18,18 +19,20 @@ def test_parse_trace_names():
     assert report.parse_trace("something_else.bin")["matrix_size"] is None
 
 
-def _row(trace, size, hits, misses, compulsory=0, cycles=None, stall=0):
-    row = {"trace": trace, "cache_size": size, "line_size": 64, "associativity": 8,
+def _row(trace, size, hits, misses, compulsory=0, cycles=None, stall=None):
+    """One simulator CSV row. Cycles default to 1 per access plus a 100-cycle stall per miss."""
+    if cycles is None:
+        stall = 100 * misses
+        cycles = hits + misses + stall
+    return {"trace": trace, "cache_size": size, "line_size": 64, "associativity": 8,
             "num_sets": 1, "policy": "LRU", "total_requests": hits + misses,
             "request_hits": hits, "request_misses": misses, "line_accesses": hits + misses,
             "split_accesses": 0, "read_hits": hits, "write_hits": 0, "read_misses": misses,
             "write_misses": 0, "line_hit_rate": hits / (hits + misses),
             "compulsory_misses": compulsory, "conflict_misses": 0,
             "capacity_misses": misses - compulsory, "clean_evictions": 0, "dirty_evictions": 0,
-            "flushed_dirty_lines": 0, "dram_bytes_read": misses * 64, "dram_bytes_written": 0}
-    if cycles is None:  # simulator output from before cycle accounting
-        return row
-    return {**row, "flush_at_end": 0, "total_cycles": cycles, "memory_stall_cycles": stall,
+            "flushed_dirty_lines": 0, "dram_bytes_read": misses * 64, "dram_bytes_written": 0,
+            "flush_at_end": 0, "total_cycles": cycles, "memory_stall_cycles": stall,
             "hit_latency_cycles": 1, "miss_penalty_cycles": 100, "dram_bandwidth_bytes_per_cycle": 16}
 
 
@@ -42,7 +45,7 @@ def test_metrics_and_groups():
     df = report.add_metrics(raw)
     base = df[df["label"] == "ijk row_major fp32"].iloc[0]
     assert base["hit_rate"] == 0.75
-    assert pd.isna(base["cycles_per_access"])  # no cycle columns in this simulator output
+    assert base["cycles_per_access"] == 26  # (75 + 25 + 25 * 100) cycles / 100 line accesses
     assert base["traffic_vs_min"] == 5  # 25 lines read vs 5 compulsory
     # The baseline belongs to every group; the tiled trace only to Tiling.
     assert list(report.group_rows(df, "Loop order")["variant"]) == ["ijk", "kij"]
@@ -102,13 +105,13 @@ def test_simulator_cycles(tmp_path):
     cfg = report.config_summary(df)
     assert (cfg["hit_latency_cycles"], cfg["miss_penalty_cycles"], cfg["flush"]) == (1, 100, False)
 
-    # First report without cycle counts (older simulator), second with them.
+    # First a report from before cycle accounting: strip the cycle columns from its metrics.csv.
     results = tmp_path / "results.csv"
     reports = tmp_path / "reports"
-    pd.DataFrame([_row(r["trace"], 1024, r["request_hits"], r["request_misses"]) for r in rows]).to_csv(
-        results, index=False)
-    report.main(["--results", str(results), "--reports-dir", str(reports), "--label", "old"])
     pd.DataFrame(rows).to_csv(results, index=False)
+    report.main(["--results", str(results), "--reports-dir", str(reports), "--label", "old"])
+    old = reports / "latest" / "metrics.csv"
+    pd.read_csv(old).drop(columns=["total_cycles", "memory_stall_cycles"]).to_csv(old, index=False)
     report.main(["--results", str(results), "--reports-dir", str(reports), "--label", "new"])
     summary = (reports / "latest" / "summary.md").read_text()
     assert "previous report has no cycle counts" in summary
@@ -122,3 +125,12 @@ def test_simulator_cycles(tmp_path):
     cmp = pd.read_csv(reports / "latest" / "comparison.csv").set_index("label")
     assert abs(cmp.loc["ijk row_major fp32", "total_cycles_pct"] - 10) < 1e-9
     assert "Total cycle change (%)" in (reports / "latest" / "summary.md").read_text()
+
+
+def test_old_simulator_results_rejected(tmp_path):
+    row = _row("gemm_32_ijk_row_major_fp32.bin", 1024, 75, 25)
+    old = {k: v for k, v in row.items() if "cycle" not in k and k != "flush_at_end"}
+    results = tmp_path / "results.csv"
+    pd.DataFrame([old]).to_csv(results, index=False)
+    with pytest.raises(SystemExit, match="older simulator"):
+        report.main(["--results", str(results), "--reports-dir", str(tmp_path / "reports")])
