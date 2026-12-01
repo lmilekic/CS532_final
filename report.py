@@ -114,7 +114,7 @@ def group_rows(df, group):
 
 # --- Metrics -------------------------------------------------------------------
 
-def add_metrics(df, hit_latency, miss_penalty):
+def add_metrics(df):
     df = df.copy()
     dims = df["trace"].apply(parse_trace).apply(pd.Series)
     df = pd.concat([df, dims], axis=1)
@@ -138,9 +138,19 @@ def add_metrics(df, hit_latency, miss_penalty):
     n = df["matrix_size"].astype("float")
     df["flops"] = 2 * n ** 3
     df["flops_per_dram_byte"] = df["flops"] / df["dram_bytes"].where(df["dram_bytes"] > 0)
-    # Simple AMAT model, per line access, in cycles (assumptions set on the CLI).
-    df["amat_cycles"] = hit_latency + df["miss_rate"] * miss_penalty
+    # Cycles come from the simulator, which already charges hit latency, miss penalty,
+    # DRAM bandwidth, write-backs and late prefetches. Older simulators don't report them.
+    if "total_cycles" in df:
+        df["cycles_per_access"] = df["total_cycles"] / df["line_accesses"]
+        df["stall_share"] = df["memory_stall_cycles"] / df["total_cycles"].where(df["total_cycles"] > 0)
+    else:
+        for col in ("total_cycles", "memory_stall_cycles", "cycles_per_access", "stall_share"):
+            df[col] = float("nan")
     return df
+
+
+def has_cycles(df):
+    return bool(df["total_cycles"].notna().any())
 
 
 # --- Charts --------------------------------------------------------------------
@@ -297,18 +307,20 @@ def label_order(df):
 
 # --- Comparison ------------------------------------------------------------------
 
-COMPARE_COLS = ["hit_rate", "dram_bytes", "conflict_misses", "capacity_misses"]
+COMPARE_COLS = ["hit_rate", "dram_bytes", "conflict_misses", "capacity_misses", "total_cycles"]
 
 
 def compare(cur, prev):
     """Join two metrics tables on (trace, cache size); deltas are current - previous."""
     keys = ["trace_name", "cache_size"]
-    p = prev[keys + ["label"] + COMPARE_COLS].rename(
+    # Reports from before cycle accounting have no total_cycles column.
+    p = prev.reindex(columns=keys + ["label"] + COMPARE_COLS).rename(
         columns={c: f"{c}_prev" for c in COMPARE_COLS + ["label"]})
     m = cur[keys + ["label"] + COMPARE_COLS].merge(p, on=keys, how="outer", indicator=True)
     m["label"] = m["label"].fillna(m.pop("label_prev"))
     for c in COMPARE_COLS:
         m[f"{c}_delta"] = m[c] - m[f"{c}_prev"]
+    m["total_cycles_pct"] = 100 * m["total_cycles_delta"] / m["total_cycles_prev"].where(m["total_cycles_prev"] > 0)
     m["status"] = m["_merge"].map({"both": "both", "left_only": "new", "right_only": "removed"})
     order = {l: i for i, l in enumerate(label_order(pd.concat([cur, prev])))}
     m["label_order"] = m["label"].map(order)
@@ -320,15 +332,23 @@ def cmp_labels(cmp):
     return list(dict.fromkeys(cmp.sort_values("label_order")["label"]))
 
 
+TIMING_COLS = ("hit_latency_cycles", "miss_penalty_cycles", "dram_bandwidth_bytes_per_cycle")
+
+
 def config_summary(df):
     """Cache geometry settings that are constant across a run, or the set of values seen."""
     out = {}
-    for col in ("line_size", "associativity", "policy"):
+    for col in ("line_size", "associativity", "policy") + TIMING_COLS:
+        if col not in df:  # timing columns are missing from older simulator output
+            continue
         vals = sorted(df[col].unique().tolist())
         out[col] = vals[0] if len(vals) == 1 else vals
     out["cache_sizes"] = sorted(int(s) for s in df["cache_size"].unique())
     out["matrix_sizes"] = sorted(int(s) for s in df["matrix_size"].dropna().unique())
-    out["flush"] = bool((df["flushed_dirty_lines"] > 0).any())
+    if "flush_at_end" in df:
+        out["flush"] = bool(df["flush_at_end"].astype(bool).any())
+    else:
+        out["flush"] = bool((df["flushed_dirty_lines"] > 0).any())
     out["traces"] = int(df["trace_name"].nunique())
     return out
 
@@ -368,10 +388,11 @@ def git_info():
 # --- Report ---------------------------------------------------------------------------
 
 def find_previous(reports_dir, current):
-    candidates = sorted(p for p in reports_dir.iterdir()
-                        if p.is_dir() and not p.is_symlink() and p != current and (p / "metrics.csv").exists())
-    earlier = [p for p in candidates if p.name < current.name]
-    return earlier[-1] if earlier else None
+    """The most recently written report other than current. Uses file times, not directory
+    names: names only have one-second resolution, and the label suffix would decide ties."""
+    candidates = [p for p in reports_dir.iterdir()
+                  if p.is_dir() and not p.is_symlink() and p != current and (p / "metrics.csv").exists()]
+    return max(candidates, key=lambda p: (p / "metrics.csv").stat().st_mtime_ns, default=None)
 
 
 def build_summary(df, info, cmp, prev_dir, prev_info, charts):
@@ -382,9 +403,12 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
           f"{cfg['line_size']} B lines, {cfg['associativity']}-way, {cfg['policy']}"
           f"{', flush at end' if cfg['flush'] else ''}",
           f"- Matrix sizes: {', '.join(str(n) for n in cfg['matrix_sizes'])}",
-          f"- Git: {info['git']['commit']}{' (uncommitted changes)' if info['git']['dirty'] else ''}",
-          f"- AMAT model: {info['amat_model']['hit_latency']} cycle hit, "
-          f"{info['amat_model']['miss_penalty']} cycle miss penalty"]
+          f"- Git: {info['git']['commit']}{' (uncommitted changes)' if info['git']['dirty'] else ''}"]
+    if "hit_latency_cycles" in cfg:
+        L.append(f"- Timing (from the simulator): {cfg['hit_latency_cycles']}-cycle hit, "
+                 f"{cfg['miss_penalty_cycles']}-cycle miss penalty, "
+                 f"{cfg['dram_bandwidth_bytes_per_cycle']} B/cycle DRAM bandwidth")
+    cycles = has_cycles(df)
     for k, v in info.get("meta", {}).items():
         L.append(f"- {k}: `{v}`")
     L.append("")
@@ -393,6 +417,7 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
         L += [f"## Change vs previous report (`{prev_dir.name}`)", ""]
         diffs = [f"{k}: {prev_info['config'].get(k)} → {cfg.get(k)}"
                  for k in ("cache_sizes", "line_size", "associativity", "policy", "matrix_sizes", "flush")
+                 + TIMING_COLS
                  if prev_info and prev_info["config"].get(k) != cfg.get(k)]
         for k in sorted(set(info.get("meta", {})) | set((prev_info or {}).get("meta", {}))):
             a, b = (prev_info or {}).get("meta", {}).get(k), info.get("meta", {}).get(k)
@@ -414,6 +439,11 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
                   md_table(t, "{:+.2f}"), ""]
             t = pivot(both, "dram_bytes_delta", 1 / 1024).reindex(cmp_labels(both))
             L += ["DRAM traffic change (KB):", "", md_table(t, "{:+.1f}")]
+        if not both.empty and both["total_cycles_pct"].notna().any():
+            t = pivot(both, "total_cycles_pct").reindex(cmp_labels(both))
+            L += ["", "Total cycle change (%):", "", md_table(t, "{:+.2f}")]
+        elif not both.empty and cycles:
+            L += ["", "No cycle comparison: the previous report has no cycle counts."]
         for status, word in (("new", "New"), ("removed", "No longer present")):
             s = cmp[cmp["status"] == status]
             if not s.empty:
@@ -445,9 +475,12 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
                   md_table(pivot(g, "hit_rate", 100, "variant")), "",
                   "DRAM traffic (KB, read + written):", "",
                   md_table(pivot(g, "dram_bytes", 1 / 1024, "variant")), ""]
+            if cycles:
+                L += ["Cycles per line access:", "",
+                      md_table(pivot(g, "cycles_per_access", 1, "variant"), "{:.2f}"), ""]
         big = max(cfg["cache_sizes"])
         s = sub[sub["cache_size"] == big].set_index("label").reindex(label_order(sub))
-        t = pd.DataFrame({
+        cols = {
             "hit %": s["hit_rate"] * 100,
             "read hit %": s["read_hit_rate"] * 100,
             "write hit %": s["write_hit_rate"] * 100,
@@ -456,12 +489,18 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
             "capacity %": s["capacity_share"] * 100,
             "traffic / min": s["traffic_vs_min"],
             "FLOP / DRAM byte": s["flops_per_dram_byte"],
-            "AMAT (cyc)": s["amat_cycles"],
-        })
+        }
+        note = ""
+        if cycles:
+            cols["cycles / access"] = s["cycles_per_access"]
+            cols["stall %"] = s["stall_share"] * 100
+            note = (" *cycles / access* and *stall %* (share of cycles spent waiting on memory) "
+                    "come from the simulator's cycle count.")
+        t = pd.DataFrame(cols)
         t.index.name = "trace"
         L += [f"### Detail at {fmt_bytes(big)}", "",
               "Miss shares are % of misses. *traffic / min* is DRAM bytes read ÷ compulsory-only traffic "
-              "(1.0 = every line fetched exactly once).", "", md_table(t, "{:.2f}"), ""]
+              f"(1.0 = every line fetched exactly once).{note}", "", md_table(t, "{:.2f}"), ""]
 
     L += ["## Charts", ""]
     for c in charts:
@@ -491,8 +530,6 @@ def main(argv=None):
     cmp_group.add_argument("--no-compare", action="store_true", help="skip the comparison")
     parser.add_argument("--meta", action="append", metavar="KEY=VALUE",
                         help="extra run settings to record (repeatable); the pipeline passes its options here")
-    parser.add_argument("--hit-latency", type=float, default=1, help="AMAT hit latency, cycles (default: 1)")
-    parser.add_argument("--miss-penalty", type=float, default=100, help="AMAT miss penalty, cycles (default: 100)")
     args = parser.parse_args(argv)
 
     results = Path(args.results)
@@ -501,7 +538,7 @@ def main(argv=None):
     raw = pd.read_csv(results)
     if raw.empty:
         raise SystemExit(f"error: {results} has no rows.")
-    df = add_metrics(raw, args.hit_latency, args.miss_penalty)
+    df = add_metrics(raw)
     unknown = df[df["matrix_size"].isna()]["trace_name"].unique()
     if len(unknown):
         print(f"warning: unrecognised trace names left out of charts and tables: {', '.join(unknown)}",
@@ -524,7 +561,6 @@ def main(argv=None):
         "git": git_info(),
         "config": config_summary(df),
         "meta": parse_meta(args.meta),
-        "amat_model": {"hit_latency": args.hit_latency, "miss_penalty": args.miss_penalty},
     }
     if args.label:
         info["meta"] = {"label": args.label, **info["meta"]}
@@ -556,6 +592,9 @@ def main(argv=None):
             (f"hit_rate_heatmap_N{n}.png", lambda p: chart_heatmap(known, n, p)),
             (f"miss_breakdown_N{n}.png", lambda p: chart_miss_breakdown(known, n, p)),
         ]
+        if has_cycles(known):
+            specs.insert(2, (f"cycles_per_access_by_group_N{n}.png", lambda p: chart_groups_vs_cache(
+                known, n, "cycles_per_access", "Cycles per line access", "Cycles per access vs cache size", p)))
         for fname, draw in specs:
             draw(out / "charts" / fname)
             charts.append(out / "charts" / fname)

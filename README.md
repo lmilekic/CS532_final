@@ -154,12 +154,12 @@ Each report directory contains:
 | File | Contents |
 |---|---|
 | `summary.md` | Run settings, changes since the previous report, best and worst traces per cache size, per-experiment tables (loop order, layout, precision, tiling), and a detail table for the largest cache |
-| `charts/*.png` | Hit rate and DRAM traffic vs cache size per experiment, hit-rate heatmap, 3C miss breakdown, and hit-rate change vs the previous report |
-| `metrics.csv` | Every result row plus derived metrics (hit rates, miss shares, DRAM traffic vs the compulsory-only minimum, FLOPs per DRAM byte, AMAT) |
+| `charts/*.png` | Hit rate, DRAM traffic and cycles per access vs cache size per experiment, hit-rate heatmap, 3C miss breakdown, and hit-rate change vs the previous report |
+| `metrics.csv` | Every result row plus derived metrics (hit rates, miss shares, DRAM traffic vs the compulsory-only minimum, FLOPs per DRAM byte, cycles per access, share of cycles stalled on memory) |
 | `comparison.csv` | Per trace × cache size deltas vs the previous report |
 | `results.csv`, `run_info.json` | The raw simulator output and run settings (git commit, cache geometry, pipeline options), used by later comparisons |
 
-The AMAT column uses a simple model: 1 cycle per hit plus a 100-cycle miss penalty. Change it with `--hit-latency` and `--miss-penalty`.
+Cycle figures come from the simulator's `total_cycles` and `memory_stall_cycles`, which already include hit latency, miss penalty, DRAM bandwidth, write-backs and late prefetches. To change the timing model, pass the simulator's timing options through `SIM_ARGS`. For results from a simulator without cycle counts, the report leaves out the cycle tables and chart.
 
 ### Trace format
 

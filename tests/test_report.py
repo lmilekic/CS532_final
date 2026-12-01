@@ -18,8 +18,8 @@ def test_parse_trace_names():
     assert report.parse_trace("something_else.bin")["matrix_size"] is None
 
 
-def _row(trace, size, hits, misses, compulsory=0):
-    return {"trace": trace, "cache_size": size, "line_size": 64, "associativity": 8,
+def _row(trace, size, hits, misses, compulsory=0, cycles=None, stall=0):
+    row = {"trace": trace, "cache_size": size, "line_size": 64, "associativity": 8,
             "num_sets": 1, "policy": "LRU", "total_requests": hits + misses,
             "request_hits": hits, "request_misses": misses, "line_accesses": hits + misses,
             "split_accesses": 0, "read_hits": hits, "write_hits": 0, "read_misses": misses,
@@ -27,6 +27,10 @@ def _row(trace, size, hits, misses, compulsory=0):
             "compulsory_misses": compulsory, "conflict_misses": 0,
             "capacity_misses": misses - compulsory, "clean_evictions": 0, "dirty_evictions": 0,
             "flushed_dirty_lines": 0, "dram_bytes_read": misses * 64, "dram_bytes_written": 0}
+    if cycles is None:  # simulator output from before cycle accounting
+        return row
+    return {**row, "flush_at_end": 0, "total_cycles": cycles, "memory_stall_cycles": stall,
+            "hit_latency_cycles": 1, "miss_penalty_cycles": 100, "dram_bandwidth_bytes_per_cycle": 16}
 
 
 def test_metrics_and_groups():
@@ -35,10 +39,10 @@ def test_metrics_and_groups():
         _row("gemm_32_kij_row_major_fp32.bin", 1024, 90, 10, compulsory=5),
         _row("gemm_32_tiled_tile16.bin", 1024, 80, 20, compulsory=5),
     ])
-    df = report.add_metrics(raw, hit_latency=1, miss_penalty=100)
+    df = report.add_metrics(raw)
     base = df[df["label"] == "ijk row_major fp32"].iloc[0]
     assert base["hit_rate"] == 0.75
-    assert base["amat_cycles"] == 26
+    assert pd.isna(base["cycles_per_access"])  # no cycle columns in this simulator output
     assert base["traffic_vs_min"] == 5  # 25 lines read vs 5 compulsory
     # The baseline belongs to every group; the tiled trace only to Tiling.
     assert list(report.group_rows(df, "Loop order")["variant"]) == ["ijk", "kij"]
@@ -76,7 +80,7 @@ def test_unrecognised_trace(tmp_path):
     reports = tmp_path / "reports"
     pd.DataFrame(rows).to_csv(results, index=False)
 
-    df = report.add_metrics(pd.DataFrame(rows), hit_latency=1, miss_penalty=100)
+    df = report.add_metrics(pd.DataFrame(rows))
     assert df["label"].tolist() == ["ijk row_major fp32", "tiled T=16", "custom.bin"]
     assert list(report.group_rows(df, "Tiling")["variant"]) == ["untiled (ijk)", "tile 16"]
 
@@ -86,3 +90,35 @@ def test_unrecognised_trace(tmp_path):
     cmp = pd.read_csv(reports / "latest" / "comparison.csv")
     assert set(cmp["status"]) == {"both"}
     assert "custom.bin" not in set(cmp["label"])
+
+
+def test_simulator_cycles(tmp_path):
+    rows = [_row("gemm_32_ijk_row_major_fp32.bin", 1024, 75, 25, cycles=2600, stall=2500),
+            _row("gemm_32_kij_row_major_fp32.bin", 1024, 90, 10, cycles=1100, stall=1000)]
+    df = report.add_metrics(pd.DataFrame(rows))
+    base = df[df["label"] == "ijk row_major fp32"].iloc[0]
+    assert base["cycles_per_access"] == 26  # 2600 cycles / 100 line accesses
+    assert abs(base["stall_share"] - 2500 / 2600) < 1e-12
+    cfg = report.config_summary(df)
+    assert (cfg["hit_latency_cycles"], cfg["miss_penalty_cycles"], cfg["flush"]) == (1, 100, False)
+
+    # First report without cycle counts (older simulator), second with them.
+    results = tmp_path / "results.csv"
+    reports = tmp_path / "reports"
+    pd.DataFrame([_row(r["trace"], 1024, r["request_hits"], r["request_misses"]) for r in rows]).to_csv(
+        results, index=False)
+    report.main(["--results", str(results), "--reports-dir", str(reports), "--label", "old"])
+    pd.DataFrame(rows).to_csv(results, index=False)
+    report.main(["--results", str(results), "--reports-dir", str(reports), "--label", "new"])
+    summary = (reports / "latest" / "summary.md").read_text()
+    assert "previous report has no cycle counts" in summary
+    assert "Cycles per line access" in summary
+    assert (reports / "latest" / "charts" / "cycles_per_access_by_group_N32.png").exists()
+
+    # Third report compares cycles with the second.
+    rows[0] = _row("gemm_32_ijk_row_major_fp32.bin", 1024, 75, 25, cycles=2860, stall=2760)
+    pd.DataFrame(rows).to_csv(results, index=False)
+    report.main(["--results", str(results), "--reports-dir", str(reports), "--label", "newer"])
+    cmp = pd.read_csv(reports / "latest" / "comparison.csv").set_index("label")
+    assert abs(cmp.loc["ijk row_major fp32", "total_cycles_pct"] - 10) < 1e-9
+    assert "Total cycle change (%)" in (reports / "latest" / "summary.md").read_text()
