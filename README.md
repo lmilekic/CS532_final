@@ -57,7 +57,7 @@ This takes well under a minute and:
 2. Builds the simulator and runs its unit tests.
 3. Simulates every trace at cache sizes of 512 B, 1 KB, 2 KB and 4 KB.
 4. Writes all results to **`output/results.csv`**, one row per trace × cache size.
-5. Runs `report.py`, which writes a report to **`output/reports/<timestamp>/`** (also linked as `output/reports/latest`) and prints a hit-rate table, plus what changed since the previous report.
+5. Runs `report.py`, which writes a report to **`output/reports/<timestamp>/`** and prints a hit-rate table, plus what changed since the previous report.
 
 Options (the environment variables also work with `make pipeline`):
 

@@ -11,8 +11,7 @@ timestamped report directory under output/reports/, so runs can be compared:
         run_info.json   git commit, cache config, pipeline settings
         charts/*.png
 
-output/reports/latest points at the newest report. By default each report is
-compared with the most recent earlier one.
+By default each report is compared with the most recent earlier one.
 
 Usage:
     python report.py                         # report on output/results.csv
@@ -303,25 +302,30 @@ COMPARE_COLS = ["hit_rate", "dram_bytes", "conflict_misses", "capacity_misses", 
 
 
 def compare(cur, prev):
-    """Join two metrics tables on (trace, cache size); deltas are current - previous."""
+    """Join two metrics tables on (trace, cache size); deltas are current - previous.
+    Labels get an 'N=<size>' prefix, since the same trace label appears once per matrix size."""
     keys = ["trace_name", "cache_size"]
+    info_cols = ["label", "matrix_size"]
     # Reports from before cycle accounting have no total_cycles column.
-    p = prev.reindex(columns=keys + ["label"] + COMPARE_COLS).rename(
-        columns={c: f"{c}_prev" for c in COMPARE_COLS + ["label"]})
-    m = cur[keys + ["label"] + COMPARE_COLS].merge(p, on=keys, how="outer", indicator=True)
-    m["label"] = m["label"].fillna(m.pop("label_prev"))
+    p = prev.reindex(columns=keys + info_cols + COMPARE_COLS).rename(
+        columns={c: f"{c}_prev" for c in COMPARE_COLS + info_cols})
+    m = cur[keys + info_cols + COMPARE_COLS].merge(p, on=keys, how="outer", indicator=True)
+    for c in info_cols:
+        m[c] = m[c].fillna(m.pop(f"{c}_prev"))
     for c in COMPARE_COLS:
         m[f"{c}_delta"] = m[c] - m[f"{c}_prev"]
     m["total_cycles_pct"] = 100 * m["total_cycles_delta"] / m["total_cycles_prev"].where(m["total_cycles_prev"] > 0)
     m["status"] = m["_merge"].map({"both": "both", "left_only": "new", "right_only": "removed"})
     order = {l: i for i, l in enumerate(label_order(pd.concat([cur, prev])))}
     m["label_order"] = m["label"].map(order)
-    return m.drop(columns="_merge").sort_values(["label_order", "cache_size"])
+    m["matrix_size"] = m["matrix_size"].astype(int)
+    m["label"] = "N=" + m["matrix_size"].astype(str) + " " + m["label"]
+    return m.drop(columns="_merge").sort_values(["matrix_size", "label_order", "cache_size"])
 
 
 def cmp_labels(cmp):
-    """Trace labels of a comparison table, in experiment order."""
-    return list(dict.fromkeys(cmp.sort_values("label_order")["label"]))
+    """Trace labels of a comparison table, in matrix-size then experiment order."""
+    return list(dict.fromkeys(cmp.sort_values(["matrix_size", "label_order"])["label"]))
 
 
 TIMING_COLS = ("hit_latency_cycles", "miss_penalty_cycles", "dram_bandwidth_bytes_per_cycle")
@@ -416,14 +420,19 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
         changed = both[both["hit_rate_delta"].abs() > 1e-9]
         if both.empty:
             L.append("No (trace, cache size) pairs in common with the previous report.")
-        elif changed.empty:
-            L.append(f"Hit rates unchanged across all {len(both)} common (trace, cache size) pairs.")
         else:
-            t = pivot(both, "hit_rate_delta", 100).reindex(cmp_labels(both))
-            L += [f"Hit-rate change in percentage points ({len(changed)} of {len(both)} pairs changed):", "",
-                  md_table(t, "{:+.2f}"), ""]
-            t = pivot(both, "dram_bytes_delta", 1 / 1024).reindex(cmp_labels(both))
-            L += ["DRAM traffic change (KB):", "", md_table(t, "{:+.1f}")]
+            if changed.empty:
+                L.append(f"Hit rates unchanged across all {len(both)} common (trace, cache size) pairs.")
+            else:
+                t = pivot(both, "hit_rate_delta", 100).reindex(cmp_labels(both))
+                L += [f"Hit-rate change in percentage points ({len(changed)} of {len(both)} pairs changed):", "",
+                      md_table(t, "{:+.2f}")]
+            # DRAM traffic can move without hit rates moving, e.g. when --flush adds write-backs.
+            if (both["dram_bytes_delta"].abs() > 0).any():
+                t = pivot(both, "dram_bytes_delta", 1 / 1024).reindex(cmp_labels(both))
+                L += ["", "DRAM traffic change (KB):", "", md_table(t, "{:+.1f}")]
+            else:
+                L += ["", "DRAM traffic unchanged."]
         if not both.empty and both["total_cycles_pct"].notna().any():
             t = pivot(both, "total_cycles_pct").reindex(cmp_labels(both))
             L += ["", "Total cycle change (%):", "", md_table(t, "{:+.2f}")]
@@ -511,6 +520,10 @@ def main(argv=None):
     parser.add_argument("--meta", action="append", metavar="KEY=VALUE",
                         help="extra run settings to record (repeatable); the pipeline passes its options here")
     args = parser.parse_args(argv)
+    # Console output uses ×, Δ and —; Windows pipes default to cp1252, which can't encode Δ.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
 
     results = Path(args.results)
     if not results.exists():
@@ -559,7 +572,7 @@ def main(argv=None):
         prev = pd.read_csv(prev_dir / "metrics.csv")
         prev = prev[prev["matrix_size"].notna()]  # unrecognised traces aren't compared
         info_path = prev_dir / "run_info.json"
-        prev_info = json.loads(info_path.read_text()) if info_path.exists() else None
+        prev_info = json.loads(info_path.read_text(encoding="utf-8")) if info_path.exists() else None
         cmp = compare(df[df["matrix_size"].notna()], prev)
         cmp.to_csv(out / "comparison.csv", index=False)
         info["compared_with"] = prev_dir.name
@@ -590,14 +603,9 @@ def main(argv=None):
     # Files
     df.drop(columns=["trace"]).to_csv(out / "metrics.csv", index=False)
     shutil.copy(results, out / "results.csv")
-    (out / "run_info.json").write_text(json.dumps(info, indent=2) + "\n")
+    (out / "run_info.json").write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
     summary = build_summary(known, info, cmp, prev_dir, prev_info, charts)
-    (out / "summary.md").write_text(summary)
-
-    latest = reports_dir / "latest"
-    if latest.is_symlink() or not latest.exists():
-        latest.unlink(missing_ok=True)
-        latest.symlink_to(out.name)
+    (out / "summary.md").write_text(summary, encoding="utf-8")
 
     # Console summary: headline hit-rate table and comparison, so a rerun shows what moved.
     print(f"Report written to {out}/ (summary.md, metrics.csv, {len(charts)} charts)")
