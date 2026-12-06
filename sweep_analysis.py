@@ -10,13 +10,15 @@ import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import LogNorm
 from matplotlib.patches import Patch
 import pandas as pd
 import seaborn as sns
 
 import report  # noqa: F401  (sets the Agg backend and chart rcParams)
 from report import BLUES, COLORS, MARKERS, TEXT_2, add_metrics, fmt_bytes, label_order, md_table
-from sweep_experiments import EXPERIMENTS
+from sweep_experiments import EXPERIMENTS, baseline_cache
+from trace_gen import LOOP_ORDERS, MEMORY_LAYOUTS, PRECISIONS
 
 BASE_LABEL = "ijk row_major fp32"
 BASE_HW = "baseline"
@@ -288,17 +290,369 @@ def notes_sw_vs_cache(df):
     return lines
 
 
+# --- Shared helpers for the remaining experiments --------------------------------------
+
+THREE_C = [("compulsory", COLORS[0]), ("conflict", COLORS[1]), ("capacity", COLORS[2])]
+
+
+def _at_baseline_cache(df, n):
+    return df[(df["n"] == n) & (df["cache_size"] == baseline_cache(n))]
+
+
+def _log2_axis(ax, values, label):
+    ax.set_xscale("log", base=2)
+    ax.set_xticks(values)
+    ax.set_xticklabels([str(v) for v in values])
+    ax.minorticks_off()
+    ax.set_xlabel(label)
+
+
+def _three_c_bars(ax, rows, x_labels):
+    """Stacked 3C misses (thousands) for rows already ordered like x_labels."""
+    bottom = pd.Series(0.0, index=range(len(rows)))
+    for kind, color in THREE_C:
+        vals = rows[f"{kind}_misses"].reset_index(drop=True).fillna(0) / 1000
+        ax.bar(range(len(rows)), vals, bottom=bottom, color=color, edgecolor="white", linewidth=1, label=kind)
+        bottom += vals
+    ax.set_xticks(range(len(rows)), x_labels)
+    ax.grid(axis="x", visible=False)
+
+
+def _heatmap(table, ax, fmt_cell, cbar_label):
+    """DRAM-traffic heatmap on a log colour scale, annotated with readable values."""
+    annot = table.map(fmt_cell)
+    sns.heatmap(table, annot=annot, fmt="", cmap=BLUES, norm=LogNorm(), linewidths=0.5,
+                cbar_kws={"label": cbar_label}, ax=ax)
+
+
+# --- line_size ---------------------------------------------------------------------
+
+def fig_line_size(df, figdir):
+    figs = []
+    for n in _sizes(df):
+        sub = df[df["n"] == n]
+        sizes, lines = sorted(sub["cache_size"].unique()), sorted(sub["line_size"].unique())
+        labels = label_order(sub)
+        fig, axes = plt.subplots(1, len(sizes), figsize=(3.4 * len(sizes), 4), sharey=True, squeeze=False)
+        for ax, size in zip(axes[0], sizes):
+            for i, label in enumerate(labels):
+                v = sub[(sub["cache_size"] == size) & (sub["label"] == label)].sort_values("line_size")
+                ax.plot(v["line_size"], _kb(v["dram_bytes"]), color=COLORS[i], marker=MARKERS[i], label=label)
+            _log2_axis(ax, lines, "Line size (B)")
+            ax.set_yscale("log")
+            ax.set_title(fmt_bytes(size), loc="left")
+        axes[0][0].set_ylabel("DRAM traffic (KB, log)")
+        axes[0][-1].legend(fontsize=8)
+        fig.suptitle(f"DRAM traffic vs line size, by cache size — {n}×{n}", x=0.01, ha="left",
+                     fontsize=13, fontweight="bold")
+        figs.append(_save(fig, figdir / f"line_size_N{n}.png",
+                          f"{n}×{n}: DRAM traffic vs line size; one panel per cache size, one line per trace"))
+
+        base = _at_baseline_cache(sub, n)
+        fig, axes = plt.subplots(1, len(labels), figsize=(3.6 * len(labels), 3.8), squeeze=False)
+        for ax, label in zip(axes[0], labels):
+            rows = base[base["label"] == label].sort_values("line_size")
+            _three_c_bars(ax, rows, [str(x) for x in rows["line_size"]])
+            ax.set_title(label, loc="left")
+            ax.set_xlabel("Line size (B)")
+        axes[0][0].set_ylabel("Misses (thousands)")
+        axes[0][-1].legend(fontsize=8)
+        fig.suptitle(f"3C misses vs line size at {fmt_bytes(baseline_cache(n))} — {n}×{n}", x=0.01, ha="left",
+                     fontsize=13, fontweight="bold")
+        figs.append(_save(fig, figdir / f"line_size_3c_N{n}.png",
+                          f"{n}×{n}: compulsory / conflict / capacity misses vs line size at the baseline cache"))
+    return figs
+
+
+def notes_line_size(df):
+    lines = []
+    for n in _sizes(df):
+        base = _at_baseline_cache(df, n)
+        t = base.pivot_table(index="label", columns="line_size", values="dram_bytes") / 1024
+        t = t.reindex([l for l in label_order(base) if l in t.index])
+        t.columns = [f"{c} B" for c in t.columns]
+        best = {label: t.columns[int(row.values.argmin())] for label, row in t.iterrows()}
+        lines += [f"**{n}×{n}** at {fmt_bytes(baseline_cache(n))}: DRAM traffic (KB) by line size", "",
+                  md_table(t), "", "Lowest-traffic line size: "
+                  + ", ".join(f"{label} → {b}" for label, b in best.items()) + ".", ""]
+    return lines
+
+
+# --- assoc_policy ----------------------------------------------------------------
+
+def fig_assoc_policy(df, figdir):
+    figs = []
+    for n in _sizes(df):
+        sub = df[df["n"] == n]
+        labels, assocs = label_order(sub), sorted(sub["associativity"].unique())
+        policies = list(dict.fromkeys(sub["policy"]))
+        fig, axes = plt.subplots(1, len(labels), figsize=(3.8 * len(labels), 3.8), sharey=True, squeeze=False)
+        for ax, label in zip(axes[0], labels):
+            for i, policy in enumerate(policies):
+                v = sub[(sub["label"] == label) & (sub["policy"] == policy)].sort_values("associativity")
+                ax.plot(v["associativity"], v["miss_rate"] * 100, color=COLORS[i], marker=MARKERS[i], label=policy)
+            _log2_axis(ax, assocs, "Associativity (ways)")
+            ax.set_title(label, loc="left")
+        axes[0][0].set_ylabel("Miss rate (%)")
+        axes[0][-1].legend(title="Policy")
+        fig.suptitle(f"Miss rate vs associativity and policy at {fmt_bytes(baseline_cache(n))} — {n}×{n}",
+                     x=0.01, ha="left", fontsize=13, fontweight="bold")
+        figs.append(_save(fig, figdir / f"assoc_policy_N{n}.png",
+                          f"{n}×{n}: miss rate vs associativity, one line per replacement policy"))
+
+        lru = sub[sub["policy"] == "LRU"]
+        fig, axes = plt.subplots(1, len(labels), figsize=(3.6 * len(labels), 3.8), squeeze=False)
+        for ax, label in zip(axes[0], labels):
+            rows = lru[lru["label"] == label].sort_values("associativity")
+            _three_c_bars(ax, rows, [str(a) for a in rows["associativity"]])
+            ax.set_title(label, loc="left")
+            ax.set_xlabel("Associativity (ways)")
+        axes[0][0].set_ylabel("Misses (thousands)")
+        axes[0][-1].legend(fontsize=8)
+        fig.suptitle(f"3C misses vs associativity (LRU) — {n}×{n}", x=0.01, ha="left", fontsize=13,
+                     fontweight="bold")
+        figs.append(_save(fig, figdir / f"assoc_policy_3c_N{n}.png",
+                          f"{n}×{n}: compulsory / conflict / capacity misses vs associativity under LRU"))
+    return figs
+
+
+def notes_assoc_policy(df):
+    lines = []
+    for n in _sizes(df):
+        sub = df[df["n"] == n]
+        hit = sub.pivot_table(index=["label", "associativity"], columns="policy", values="hit_rate")
+        lines += [f"**{n}×{n}**", ""]
+        if {"LRU", "RANDOM"} <= set(hit.columns):
+            gap = (hit["LRU"] - hit["RANDOM"]).reset_index(name="gap")
+            gap = gap[gap["associativity"] >= 4]
+            if not gap.empty:
+                worst = gap.loc[gap["gap"].abs().idxmax()]
+                lines.append(f"- Largest LRU − random hit-rate gap at ≥4 ways: {worst['gap'] * 100:+.2f} pp "
+                             f"({worst['label']}, {int(worst['associativity'])}-way).")
+        lru = sub[sub["policy"] == "LRU"]
+        for label in label_order(lru):
+            v = lru[lru["label"] == label].sort_values("associativity")
+            misses = list(v["read_misses"] + v["write_misses"])
+            k = knee(marginal_gains(misses))
+            note = (f"more ways stop helping after {int(v['associativity'].iloc[k])}-way" if k is not None
+                    else "every doubling of ways still cuts misses by ≥10%")
+            lines.append(f"- {label} (LRU): conflict misses {int(v['conflict_misses'].iloc[0]):,} at "
+                         f"{int(v['associativity'].iloc[0])}-way → {int(v['conflict_misses'].iloc[-1]):,} at "
+                         f"{int(v['associativity'].iloc[-1])}-way; {note}.")
+        lines.append("")
+    return lines
+
+
+# --- prefetch ----------------------------------------------------------------------
+
+def _with_distance(df):
+    df = df.copy()
+    df["distance"] = df["prefetch_distance"].where(df["stride_prefetch_enabled"].astype(bool), 0).astype(int)
+    return df
+
+
+def fig_prefetch(df, figdir):
+    figs = []
+    for n in _sizes(df):
+        base = _with_distance(_at_baseline_cache(df, n))
+        labels = label_order(base)
+        on = base[base["distance"] > 0]
+        dists = sorted(on["distance"].unique())
+        fig, axes = plt.subplots(3, 1, figsize=(max(8, 1.2 * len(labels)), 9), sharex=True)
+        metrics = [("prefetch_accuracy", "Accuracy (%)", 100), ("prefetch_coverage", "Coverage (%)", 100),
+                   ("prefetch_timeliness_cycles", "Timeliness (cycles early)", 1)]
+        width = 0.8 / max(len(dists), 1)
+        for ax, (col, ylabel, scale) in zip(axes, metrics):
+            for j, d in enumerate(dists):
+                v = on[on["distance"] == d].set_index("label").reindex(labels)
+                ax.bar([i + (j - (len(dists) - 1) / 2) * width for i in range(len(labels))], v[col] * scale,
+                       width=width, color=COLORS[j], label=f"distance {d}")
+            ax.set_ylabel(ylabel)
+            ax.axhline(0, color=TEXT_2, linewidth=0.8)
+            ax.grid(axis="x", visible=False)
+        axes[0].legend(ncols=len(dists), loc="lower left", bbox_to_anchor=(0, 1.02))
+        for i, label in enumerate(labels):  # no bars at all means the prefetcher never triggered
+            if on[on["label"] == label]["prefetches_issued"].sum() == 0:
+                axes[0].text(i, 2, "none issued", ha="center", va="bottom", fontsize=8, color=TEXT_2, rotation=90)
+        axes[-1].set_xticks(range(len(labels)), labels, rotation=30, ha="right")
+        fig.suptitle(f"Stride prefetcher efficiency at {fmt_bytes(baseline_cache(n))} — {n}×{n}", x=0.01, y=1.03,
+                     ha="left", fontsize=13, fontweight="bold")
+        figs.append(_save(fig, figdir / f"prefetch_efficiency_N{n}.png",
+                          f"{n}×{n}: prefetch accuracy, coverage and timeliness by access pattern and distance"))
+
+        fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
+        for ax, (col, ylabel) in zip(axes, [("dram_bytes", "DRAM traffic (KB, log)"),
+                                            ("memory_stall_cycles", "Memory stall cycles (log)")]):
+            for i, label in enumerate(labels):
+                v = base[base["label"] == label].sort_values("distance")
+                y = _kb(v[col]) if col == "dram_bytes" else v[col]
+                ax.plot(range(len(v)), y, color=COLORS[i % len(COLORS)], marker=MARKERS[i % len(MARKERS)], label=label)
+            ax.set_xticks(range(len(dists) + 1), ["off"] + [str(d) for d in dists])
+            ax.set_xlabel("Prefetch distance (lines)")
+            ax.set_yscale("log")
+            ax.set_ylabel(ylabel)
+        axes[1].legend(fontsize=8)
+        fig.suptitle(f"Effect of prefetch distance at {fmt_bytes(baseline_cache(n))} — {n}×{n}", x=0.01,
+                     ha="left", fontsize=13, fontweight="bold")
+        figs.append(_save(fig, figdir / f"prefetch_distance_N{n}.png",
+                          f"{n}×{n}: DRAM traffic and memory stall cycles vs prefetch distance"))
+    return figs
+
+
+def notes_prefetch(df):
+    lines = []
+    for n in _sizes(df):
+        base = _with_distance(_at_baseline_cache(df, n))
+        rows = []
+        for label in label_order(base):
+            v = base[base["label"] == label].set_index("distance").sort_index()
+            stalls = list(v["memory_stall_cycles"])
+            k = knee(marginal_gains(stalls))
+            rows.append({"trace": label,
+                         "stall change, best distance %": (v["memory_stall_cycles"].min() / v.loc[0, "memory_stall_cycles"] - 1) * 100,
+                         "DRAM change at best %": (v.loc[v["memory_stall_cycles"].idxmin(), "dram_bytes"] / v.loc[0, "dram_bytes"] - 1) * 100,
+                         "best distance": str(int(v["memory_stall_cycles"].idxmin())) if v["memory_stall_cycles"].idxmin() else "off",
+                         "accuracy % (d=2)": v.loc[2, "prefetch_accuracy"] * 100 if 2 in v.index else float("nan"),
+                         "coverage % (d=2)": v.loc[2, "prefetch_coverage"] * 100 if 2 in v.index else float("nan"),
+                         "gains <10% after": ("off" if k == 0 else str(int(v.index[k]))) if k is not None else "—"})
+        t = pd.DataFrame(rows).set_index("trace")
+        lines += [f"**{n}×{n}** at {fmt_bytes(baseline_cache(n))} (changes are vs prefetch off; negative is better)",
+                  "", md_table(t), ""]
+        silent = [l for l in label_order(base)
+                  if base[(base["label"] == l) & (base["distance"] > 0)]["prefetches_issued"].sum() == 0]
+        if silent:
+            lines += [f"No prefetches were issued for {', '.join(silent)}. The simulator's stride detector resets "
+                      "on repeated accesses to the same line (block stride 0), so unit-stride streams never "
+                      "train it.", ""]
+    return lines
+
+
+# --- layout_order and precision_line ----------------------------------------------------
+
+def fig_layout_order(df, figdir):
+    figs = []
+    for n in _sizes(df):
+        sub = df[df["n"] == n]
+        t = sub.pivot_table(index="order", columns="layout", values="dram_bytes") / 1024
+        t = t.reindex(index=[o for o in LOOP_ORDERS if o in t.index],
+                      columns=[l for l in MEMORY_LAYOUTS if l in t.columns])
+        fig, ax = plt.subplots(figsize=(6.5, 5))
+        _heatmap(t, ax, lambda v: f"{v:,.0f}", "DRAM traffic (KB, log colour)")
+        ax.set_xlabel("Layout")
+        ax.set_ylabel("Loop order")
+        ax.set_title(f"DRAM traffic: loop order × layout at {fmt_bytes(baseline_cache(n))} — {n}×{n}", loc="left")
+        figs.append(_save(fig, figdir / f"layout_order_N{n}.png",
+                          f"{n}×{n}: DRAM traffic (KB) for every loop order and layout"))
+    return figs
+
+
+def notes_layout_order(df):
+    lines = []
+    for n in _sizes(df):
+        sub = df[df["n"] == n]
+        t = sub.pivot_table(index="order", columns="layout", values="dram_bytes")
+        best = {layout: t[layout].idxmin() for layout in t.columns}
+        lines.append(f"- {n}×{n}: best loop order per layout: "
+                     + ", ".join(f"{layout} → {o} ({t.loc[o, layout] / 1024:,.0f} KB)" for layout, o in best.items())
+                     + ".")
+    return lines + [""]
+
+
+def fig_precision_line(df, figdir):
+    figs = []
+    for n in _sizes(df):
+        sub = df[df["n"] == n]
+        t = sub.pivot_table(index="precision", columns="line_size", values="dram_bytes") / 1024
+        t = t.reindex([p for p in PRECISIONS if p in t.index])
+        fig, ax = plt.subplots(figsize=(6.5, 4))
+        _heatmap(t, ax, lambda v: f"{v:,.0f}", "DRAM traffic (KB, log colour)")
+        ax.set_xlabel("Line size (B)")
+        ax.set_ylabel("Precision")
+        ax.set_title(f"DRAM traffic: precision × line size at {fmt_bytes(baseline_cache(n))} — {n}×{n}", loc="left")
+        figs.append(_save(fig, figdir / f"precision_line_N{n}.png",
+                          f"{n}×{n}: DRAM traffic (KB) for every precision and line size (naive ijk)"))
+    return figs
+
+
+def notes_precision_line(df):
+    lines = []
+    for n in _sizes(df):
+        sub = df[df["n"] == n]
+        t = sub.pivot_table(index="precision", columns="line_size", values="dram_bytes")
+        lines.append(f"- {n}×{n}: lowest-traffic line size per precision: "
+                     + ", ".join(f"{p} → {int(t.loc[p].idxmin())} B" for p in PRECISIONS if p in t.index) + ".")
+    return lines + [""]
+
+
+# --- Roofline (sw_vs_hw) ------------------------------------------------------------
+
+def fig_roofline(df, figdir):
+    figs = []
+    peak = df.attrs.get("peak_flops", 16.0)
+    for n in _sizes(df):
+        sub = df[df["n"] == n].dropna(subset=["flops_per_dram_byte", "attained_flops_per_cycle"])
+        if sub.empty:
+            continue
+        labels = label_order(sub)
+        changes = list(dict.fromkeys(h["hw_change"] for h in EXPERIMENTS["sw_vs_hw"].hw(n)))
+        changes = [c for c in changes if c in set(sub["hw_change"])]
+        bw = float(sub["dram_bandwidth_bytes_per_cycle"].iloc[0])
+        ridge = peak / bw
+        x_lo = min(sub["flops_per_dram_byte"].min(), ridge) / 3
+        x_hi = max(sub["flops_per_dram_byte"].max(), ridge) * 3
+        fig, ax = plt.subplots(figsize=(10, 6.5))
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.plot([x_lo, ridge, x_hi], [bw * x_lo, peak, peak], color="#191919", linewidth=1.5, zorder=1)
+        ax.text(x_hi, peak, f"assumed peak {peak:g} FLOP/cycle ", ha="right", va="bottom", fontsize=8, color=TEXT_2)
+        ax.text(x_lo * 1.2, bw * x_lo * 1.3, f"{bw:g} B/cycle", fontsize=8, color=TEXT_2, rotation=30)
+        for _, r in sub.iterrows():
+            ax.plot(r["flops_per_dram_byte"], r["attained_flops_per_cycle"], linestyle="none",
+                    marker=MARKERS[labels.index(r["label"]) % len(MARKERS)], markersize=8, alpha=0.85,
+                    color=COLORS[changes.index(r["hw_change"]) % len(COLORS)], zorder=3)
+        sw_handles = [plt.Line2D([], [], linestyle="none", marker=MARKERS[i % len(MARKERS)], color=TEXT_2,
+                                 label=l) for i, l in enumerate(labels)]
+        hw_handles = [Patch(color=COLORS[i % len(COLORS)], label=c) for i, c in enumerate(changes)]
+        leg = ax.legend(handles=sw_handles, title="Software (marker)", loc="upper left", fontsize=8)
+        ax.add_artist(leg)
+        ax.legend(handles=hw_handles, title="Hardware (colour)", loc="lower right", fontsize=8)
+        ax.set_xlim(x_lo, x_hi)
+        ax.set_ylim(sub["attained_flops_per_cycle"].min() / 3, peak * 3)
+        ax.set_xlabel("Operational intensity (FLOPs / DRAM byte)")
+        ax.set_ylabel("Attained FLOPs / cycle")
+        ax.set_title(f"Roofline: software × hardware changes — {n}×{n}", loc="left")
+        figs.append(_save(fig, figdir / f"roofline_N{n}.png",
+                          f"{n}×{n}: every software × hardware pair on a roofline. The compute peak is assumed; "
+                          "points far below the bandwidth roof are latency-bound (the simulator serializes demand "
+                          "misses). Overlapping points mean the hardware change had no effect."))
+    return figs
+
+
+def fig_sw_vs_hw_all(df, figdir):
+    return fig_sw_vs_hw(df, figdir) + fig_roofline(df, figdir)
+
+
 # --- Registry and summary ------------------------------------------------------------
 
 FIGURES = {
-    "sw_vs_hw": fig_sw_vs_hw,
-    "tile_vs_cache": fig_tile_vs_cache,
     "sw_vs_cache": fig_sw_vs_cache,
+    "tile_vs_cache": fig_tile_vs_cache,
+    "line_size": fig_line_size,
+    "assoc_policy": fig_assoc_policy,
+    "prefetch": fig_prefetch,
+    "layout_order": fig_layout_order,
+    "precision_line": fig_precision_line,
+    "sw_vs_hw": fig_sw_vs_hw_all,
 }
 NOTES = {
-    "sw_vs_hw": notes_sw_vs_hw,
-    "tile_vs_cache": notes_tile_vs_cache,
     "sw_vs_cache": notes_sw_vs_cache,
+    "tile_vs_cache": notes_tile_vs_cache,
+    "line_size": notes_line_size,
+    "assoc_policy": notes_assoc_policy,
+    "prefetch": notes_prefetch,
+    "layout_order": notes_layout_order,
+    "precision_line": notes_precision_line,
+    "sw_vs_hw": notes_sw_vs_hw,
 }
 
 

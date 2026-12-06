@@ -95,14 +95,17 @@ def test_unknown_experiment_errors(capsys):
     assert "layout_order" in capsys.readouterr().err
 
 
-def test_stale_trace_regenerated(tmp_path):
+def test_stale_trace_regenerated(tmp_path, monkeypatch):
+    generator = tmp_path / "trace_gen.py"  # stand-in, so the real file's mtime is untouched
+    generator.write_text("")
+    monkeypatch.setattr(sweep, "TRACE_GEN", generator)
     rows, _ = sweep.expand_jobs(["layout_order"], [16], tmp_path)  # n=8: baseline cache < one set
     assert sweep.ensure_traces(rows, tmp_path) == 18
     assert sweep.ensure_traces(rows, tmp_path) == 0
     old = time.time() - 3600
     for p in tmp_path.glob("*.bin"):
         os.utime(p, (old, old))
-    os.utime("trace_gen.py")
+    os.utime(generator)
     assert sweep.ensure_traces(rows, tmp_path) == 18
 
 
