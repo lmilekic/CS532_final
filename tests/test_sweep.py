@@ -53,3 +53,72 @@ def test_tile_larger_than_n_dropped(capsys):
     specs = se.traces_for(se.EXPERIMENTS["tile_vs_cache"], 16)
     assert all(s.get("tile_size", 0) <= 16 for s in specs if s.get("tiled"))
     assert "tile" in capsys.readouterr().err
+
+
+# --- Runner (sweep) ------------------------------------------------------------
+
+import json  # noqa: E402
+import os  # noqa: E402
+import time  # noqa: E402
+
+import pandas as pd  # noqa: E402
+import pytest  # noqa: E402
+
+import sweep  # noqa: E402
+
+needs_sim = pytest.mark.skipif(sweep.find_simulator_or_none() is None, reason="simulator not built")
+BASE_SETTINGS = {"size": 8192, "line": 64, "assoc": 8, "policy": "lru", "prefetch": 0}
+
+
+def test_valid_geometry():
+    assert sweep.valid_geometry(8192, 64, 8)
+    assert not sweep.valid_geometry(512, 128, 8)      # capacity smaller than one set
+    assert not sweep.valid_geometry(3 * 1024, 64, 8)  # 6 sets, not a power of two
+
+
+def test_flags_always_flush():
+    f = sweep.sim_flags({**BASE_SETTINGS, "prefetch": 2})
+    assert "--flush" in f and "--csv" in f and f[f.index("--prefetch-distance") + 1] == "2"
+    assert "--prefetch-distance" not in sweep.sim_flags(BASE_SETTINGS)
+
+
+def test_expand_skips_invalid(tmp_path):
+    rows, skipped = sweep.expand_jobs(["line_size"], [32], tmp_path)
+    assert rows and skipped
+    assert all(not sweep.valid_geometry(s["settings"]["size"], s["settings"]["line"], s["settings"]["assoc"])
+               for s in skipped)
+
+
+def test_unknown_experiment_errors(capsys):
+    with pytest.raises(SystemExit):
+        sweep.main(["--experiments", "nope", "--no-analyze"])
+    assert "layout_order" in capsys.readouterr().err
+
+
+def test_stale_trace_regenerated(tmp_path):
+    rows, _ = sweep.expand_jobs(["layout_order"], [16], tmp_path)  # n=8: baseline cache < one set
+    assert sweep.ensure_traces(rows, tmp_path) == 18
+    assert sweep.ensure_traces(rows, tmp_path) == 0
+    old = time.time() - 3600
+    for p in tmp_path.glob("*.bin"):
+        os.utime(p, (old, old))
+    os.utime("trace_gen.py")
+    assert sweep.ensure_traces(rows, tmp_path) == 18
+
+
+@needs_sim
+def test_small_sweep_end_to_end(tmp_path):
+    d = sweep.run_sweep(["layout_order", "sw_vs_hw"], [16], out_root=tmp_path, label="t")
+    df = pd.read_csv(d / "results.csv")
+    assert set(df["experiment"]) == {"layout_order", "sw_vs_hw"}
+    assert (df["flush_at_end"] == 1).all()
+    info = json.loads((d / "run_info.json").read_text())
+    assert info["rows"] == len(df) and info["jobs_run"] < len(df)  # the ijk baseline job is shared
+
+
+@needs_sim
+def test_sim_failure_leaves_no_results(tmp_path, monkeypatch):
+    monkeypatch.setattr(sweep, "sim_flags", lambda s: ["--size", "abc", "--csv"])
+    with pytest.raises(SystemExit):
+        sweep.run_sweep(["layout_order"], [16], out_root=tmp_path)
+    assert not list(tmp_path.glob("*/results.csv*"))

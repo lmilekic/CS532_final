@@ -16,7 +16,7 @@ endif
 CMAKE_CACHE := $(BUILD)/CMakeCache.txt
 export BUILD MAKE
 
-.PHONY: all setup test traces notebook pipeline report clean
+.PHONY: all setup test traces notebook pipeline report sweep clean
 
 all: $(CMAKE_CACHE)
 	$(CMAKE) --build "$(BUILD)" --target cache_sim
@@ -50,6 +50,11 @@ pipeline:
 # Report on the existing output/results.csv (timestamped dir in output/reports/)
 report:
 	"$(VENV_PYTHON)" report.py
+
+# Parameter sweep: experiments in sweep_experiments.py -> output/sweeps/<timestamp>/
+# e.g. make sweep SWEEP_ARGS="--sizes 64 128 --label writeup"
+sweep:
+	"$(VENV_PYTHON)" sweep.py $(SWEEP_ARGS)
 
 clean:
 	$(CMAKE) -E rm -rf "$(BUILD)"
