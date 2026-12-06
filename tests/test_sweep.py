@@ -28,3 +28,28 @@ def test_generate_trace_writes_named_file(tmp_path):
     p = trace_gen.generate_trace(8, {"tiled": True, "tile_size": 4, "layout": "blocked"}, tmp_path)
     assert p == tmp_path / "gemm_8_tiled_tile4_blocked_fp32.bin"
     assert p.stat().st_size == (2 * 8**3 + 8**2) * trace_gen.RECORD_SIZE
+
+
+# --- Experiment definitions (sweep_experiments) -------------------------------
+
+import sweep_experiments as se  # noqa: E402
+
+
+def test_cache_sizes_scale_with_n():
+    assert se.cache_sizes(64) == [2048, 4096, 8192, 16384, 32768]
+    assert se.cache_sizes(32) == [512, 1024, 2048, 4096, 8192]
+    assert se.baseline_cache(64) == 8192
+
+
+def test_experiment_set():
+    assert list(se.EXPERIMENTS) == ["sw_vs_cache", "tile_vs_cache", "line_size", "assoc_policy",
+                                    "prefetch", "layout_order", "precision_line", "sw_vs_hw"]
+    hw = se.EXPERIMENTS["sw_vs_hw"].hw(64)
+    assert [h["hw_change"] for h in hw] == ["baseline", "2× cache", "4× cache", "2× assoc",
+                                            "2× line", "prefetch d=2"]
+
+
+def test_tile_larger_than_n_dropped(capsys):
+    specs = se.traces_for(se.EXPERIMENTS["tile_vs_cache"], 16)
+    assert all(s.get("tile_size", 0) <= 16 for s in specs if s.get("tiled"))
+    assert "tile" in capsys.readouterr().err
