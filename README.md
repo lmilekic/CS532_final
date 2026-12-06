@@ -115,7 +115,7 @@ Each sweep directory holds:
 
 Traces are shared between sweeps in `output/sweeps/traces/` and regenerated when `trace_gen.py` is newer than they are. Tiled traces with a blocked layout use the tile size as the block size.
 
-To add an experiment, add an `Experiment` to `EXPERIMENTS` in `sweep_experiments.py` (its traces and the hardware overrides it varies) and figure and note functions to `FIGURES` and `NOTES` in `sweep_analysis.py`. Tests: `.venv/bin/python -m pytest tests/test_sweep.py`.
+To add an experiment, add an `Experiment` to `EXPERIMENTS` in `sweep_experiments.py` (its traces and the hardware overrides it varies) and figure and note functions to `FIGURES` and `NOTES` in `sweep_analysis.py`.
 
 Known limitation: the simulator's stride prefetcher resets on repeated accesses to the same cache line, so it never triggers on unit-stride streams (the ikj and kij loop orders). The summary notes this where it applies.
 
