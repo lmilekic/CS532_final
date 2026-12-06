@@ -75,6 +75,50 @@ To try a change, run `make pipeline`, change one setting or some code, and run i
 
 Why such small caches? The default matrices are 32×32, so all three together are only 12 KB of fp32. At 8 KB and above, almost every trace shows only compulsory misses, so the default sizes stay at or below 4 KB. With the default 8-way associativity, 512 B is the smallest valid size. To model realistic cache sizes, generate larger matrices with `TRACE_ARGS="--sizes 64 128"`. 64 or 128 is practical. 512 exceeds the generator's 1 GB trace limit and would take hours to generate in Python.
 
+## Run the parameter sweep
+
+```sh
+make sweep
+```
+
+`make pipeline` simulates one hardware configuration. `make sweep` runs a fixed set of named experiments, each varying one or two software or hardware settings around a shared baseline. It writes the results, figures and a summary to **`output/sweeps/<timestamp>/`**. The default sweep (64×64 matrices) takes a few seconds once traces exist.
+
+| Experiment | Varies | Question |
+|---|---|---|
+| `sw_vs_cache` | every software variant × cache size | How does each software choice's DRAM traffic scale with capacity? |
+| `tile_vs_cache` | tile size × cache size | Where does tiling hit diminishing returns? |
+| `line_size` | line size × cache size | Spatial locality vs pollution per access pattern |
+| `assoc_policy` | associativity × replacement policy | How many conflict misses do more ways remove; does policy matter? |
+| `prefetch` | prefetch distance × cache size, per loop order | Prefetch accuracy, coverage and timeliness |
+| `layout_order` | loop order × layout | How do layout and loop order interact? |
+| `precision_line` | precision × line size | Does narrower data interact with line size? |
+| `sw_vs_hw` | each single software change × each single hardware change | Which change buys the most DRAM and stall reduction? |
+
+```sh
+make sweep SWEEP_ARGS="--sizes 64 128 --label writeup"    # the run for the write-up
+make sweep SWEEP_ARGS="--experiments sw_vs_hw prefetch"  # only some experiments
+.venv/bin/python sweep.py --list                         # list the experiments
+.venv/bin/python sweep.py --analyze output/sweeps/<dir>  # redo figures and summary only
+.venv/bin/python sweep.py --help                         # all options
+```
+
+Each sweep directory holds:
+
+| File | Contents |
+|---|---|
+| `results.csv` | One row per experiment × trace × hardware setting: `experiment`, `n`, `hw_change`, then the simulator's CSV columns |
+| `run_info.json` | Git commit, matrix sizes, experiment questions, runs skipped for invalid cache geometry, timing |
+| `figures/` | The charts (seaborn heatmaps, roofline, 3C breakdowns, prefetch efficiency, …) |
+| `summary.md` | Per experiment: its question, figures, tables, and mechanical observations such as the largest single gain and where gains fall below 10% |
+
+**Baseline hardware**, used for every setting an experiment doesn't vary: 64 B lines, 8-way, LRU, no prefetch, default timing, and `--flush` always on, so dirty lines left at the end count as DRAM writes. Cache sizes scale with the matrix size N: experiments that sweep capacity use powers of two from N²/2 to 8·N² bytes (the fp32 footprint is 12·N²), and experiments that hold it fixed use 2·N². Combinations the simulator rejects (for example a 128 B line in a 512 B, 8-way cache) are skipped with a warning.
+
+Traces are shared between sweeps in `output/sweeps/traces/` and regenerated when `trace_gen.py` is newer than they are. Tiled traces with a blocked layout use the tile size as the block size.
+
+To add an experiment, add an `Experiment` to `EXPERIMENTS` in `sweep_experiments.py` (its traces and the hardware overrides it varies) and figure and note functions to `FIGURES` and `NOTES` in `sweep_analysis.py`. Tests: `.venv/bin/python -m pytest tests/test_sweep.py`.
+
+Known limitation: the simulator's stride prefetcher resets on repeated accesses to the same cache line, so it never triggers on unit-stride streams (the ikj and kij loop orders). The summary notes this where it applies.
+
 ## All commands
 
 | Command | What it does |
@@ -82,6 +126,7 @@ Why such small caches? The default matrices are 32×32, so all three together ar
 | `make setup` | Create `.venv` and install Python dependencies (one time) |
 | `make pipeline` | Full end-to-end run: traces → simulator → `output/results.csv` → report |
 | `make report` | Generate a report from the existing `output/results.csv` |
+| `make sweep` | Run the parameter-sweep experiments → `output/sweeps/<timestamp>/` (options via `SWEEP_ARGS`) |
 | `make traces` | Run only `trace_gen.py` (Stage 1) |
 | `make notebook` | Execute the notebook end to end; executed copy saved to `output/` |
 | `make` | Build the simulator (to `build/msys2-<environment>/` in MSYS2) |
