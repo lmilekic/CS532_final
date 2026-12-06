@@ -18,6 +18,7 @@ Usage:
     python report.py --label assoc4          # tag the directory name
     python report.py --compare output/reports/2026-11-27_101500
     python report.py --no-compare
+    python report.py --peak-flops 32         # assumed compute peak for the roofline
 """
 
 import argparse
@@ -141,6 +142,13 @@ def add_metrics(df):
     # DRAM bandwidth, write-backs and late prefetches.
     df["cycles_per_access"] = df["total_cycles"] / df["line_accesses"]
     df["stall_share"] = df["memory_stall_cycles"] / df["total_cycles"].where(df["total_cycles"] > 0)
+    df["attained_flops_per_cycle"] = df["flops"] / df["total_cycles"].where(df["total_cycles"] > 0)
+    # The simulator reports 0 for ratios with nothing to divide by; NaN keeps them out of
+    # tables and charts instead of showing up as "0% accurate".
+    on = df["stride_prefetch_enabled"].astype(bool)
+    df["prefetch_accuracy"] = df["prefetch_accuracy"].where(on & (df["prefetches_issued"] > 0))
+    df["prefetch_coverage"] = df["prefetch_coverage"].where(on)
+    df["prefetch_timeliness_cycles"] = df["prefetch_timeliness_cycles"].where(on & (df["prefetches_useful"] > 0))
     return df
 
 
@@ -179,31 +187,126 @@ def _cache_axis(ax, sizes):
     ax.set_xlabel("Cache size")
 
 
+def _no_traces(ax):
+    ax.text(0.5, 0.5, "no traces", ha="center", va="center", transform=ax.transAxes, color=TEXT_2)
+
+
+def _variant_style(i):
+    return {"color": COLORS[i % len(COLORS)], "marker": MARKERS[i % len(MARKERS)],
+            "markeredgecolor": "white", "markeredgewidth": 1.5}
+
+
+def _group_panel(ax, sub_n, group, metric, sizes, scale=1.0, logy=False, legend=True):
+    """One experiment group in one panel: metric vs cache size, a line per variant."""
+    g = group_rows(sub_n, group)
+    if g.empty:
+        _no_traces(ax)
+        return
+    for i, variant in enumerate(g["variant"].cat.categories):
+        v = g[g["variant"] == variant]
+        if v.empty:
+            continue
+        ax.plot(v["cache_size"], v[metric] * scale, markersize=7, linewidth=2, label=str(variant),
+                **_variant_style(i))
+    _cache_axis(ax, sizes)
+    if logy:
+        ax.set_yscale("log")
+    if legend:
+        ax.legend(loc="best")
+
+
 def chart_groups_vs_cache(df, n, metric, ylabel, title, path, scale=1.0, logy=False):
     """2x2 small multiples: one panel per experiment group, metric vs cache size."""
     sub_n = df[df["matrix_size"] == n]
     sizes = sorted(sub_n["cache_size"].unique())
     fig, axes = plt.subplots(2, 2, figsize=(11, 7.5), sharey=True)
     for ax, group in zip(axes.flat, GROUPS):
-        g = group_rows(sub_n, group)
         ax.set_title(group, loc="left")
-        if g.empty:
-            ax.text(0.5, 0.5, "no traces", ha="center", va="center", transform=ax.transAxes, color=TEXT_2)
-            continue
-        for i, variant in enumerate(g["variant"].cat.categories):
-            v = g[g["variant"] == variant]
-            if v.empty:
-                continue
-            ax.plot(v["cache_size"], v[metric] * scale, color=COLORS[i % len(COLORS)],
-                    marker=MARKERS[i % len(MARKERS)], markersize=7, linewidth=2,
-                    markeredgecolor="white", markeredgewidth=1.5, label=str(variant))
-        _cache_axis(ax, sizes)
-        if logy:
-            ax.set_yscale("log")
-        ax.legend(loc="best")
+        _group_panel(ax, sub_n, group, metric, sizes, scale, logy)
     for ax in axes[:, 0]:
         ax.set_ylabel(ylabel)
     fig.suptitle(f"{title} — {n}×{n} GEMM", x=0.01, ha="left", fontsize=13, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+PREFETCH_ROWS = [("prefetch_accuracy", "Accuracy (%)", 100),
+                 ("prefetch_coverage", "Coverage (%)", 100),
+                 ("prefetch_timeliness_cycles", "Timeliness (cycles,\n+ early / − late)", 1)]
+
+
+def chart_prefetch(df, n, path):
+    """Prefetcher efficiency: a row per metric (accuracy, coverage, timeliness), a column per group."""
+    sub_n = df[df["matrix_size"] == n]
+    sizes = sorted(sub_n["cache_size"].unique())
+    fig, axes = plt.subplots(len(PREFETCH_ROWS), len(GROUPS), figsize=(16, 11), sharey="row")
+    for r, (metric, ylabel, scale) in enumerate(PREFETCH_ROWS):
+        for c, group in enumerate(GROUPS):
+            ax = axes[r, c]
+            if r == 0:
+                ax.set_title(group, loc="left")
+            _group_panel(ax, sub_n, group, metric, sizes, scale, legend=(r == 0))
+            if metric == "prefetch_timeliness_cycles":
+                ax.axhline(0, color=TEXT_2, linewidth=1)
+            if r < len(PREFETCH_ROWS) - 1:
+                ax.set_xlabel("")
+        axes[r, 0].set_ylabel(ylabel)
+    fig.suptitle(f"Prefetcher efficiency — {n}×{n} GEMM", x=0.01, ha="left", fontsize=13, fontweight="bold")
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def chart_roofline(df, n, peak, path):
+    """Roofline: attained FLOPs/cycle vs FLOPs per DRAM byte, one panel per experiment group.
+    Each variant is a line through its cache sizes; bigger markers are bigger caches."""
+    sub_n = df[df["matrix_size"] == n].dropna(subset=["flops_per_dram_byte", "attained_flops_per_cycle"])
+    sizes = sorted(sub_n["cache_size"].unique())
+    msize = {s: 4 + 3 * i for i, s in enumerate(sizes)}
+    bws = sorted(sub_n["dram_bandwidth_bytes_per_cycle"].unique())
+    ridges = [peak / bw for bw in bws]
+    xs = sub_n["flops_per_dram_byte"]
+    x_lo = min(xs.min(), min(ridges)) / 4
+    x_hi = max(xs.max(), max(ridges)) * 4
+    y_lo = sub_n["attained_flops_per_cycle"].min() / 4
+    fig, axes = plt.subplots(2, 2, figsize=(11, 8.5), sharex=True, sharey=True)
+    for ax, group in zip(axes.flat, GROUPS):
+        ax.set_title(group, loc="left")
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        for bw, ridge in zip(bws, ridges):
+            ax.plot([x_lo, ridge, x_hi], [bw * x_lo, peak, peak], color=TEXT, linewidth=1.5, zorder=1)
+            ax.axvline(ridge, color=TEXT_2, linewidth=0.8, linestyle=":", zorder=1)
+            ax.annotate(f"ridge {ridge:g} FLOP/B", (ridge, peak), xytext=(4, -12), textcoords="offset points",
+                        fontsize=8, color=TEXT_2)
+        ax.text(x_hi, peak, f"assumed peak {peak:g} FLOP/cycle ", ha="right", va="bottom", fontsize=8,
+                color=TEXT_2)
+        g = group_rows(sub_n, group)
+        if g.empty:
+            _no_traces(ax)
+            continue
+        for i, variant in enumerate(g["variant"].cat.categories):
+            v = g[g["variant"] == variant].sort_values("cache_size")
+            if v.empty:
+                continue
+            style = _variant_style(i)
+            ax.plot(v["flops_per_dram_byte"], v["attained_flops_per_cycle"], color=style["color"],
+                    linewidth=1, alpha=0.6, zorder=2)
+            for _, row in v.iterrows():
+                ax.plot(row["flops_per_dram_byte"], row["attained_flops_per_cycle"], linestyle="none",
+                        markersize=msize[row["cache_size"]], zorder=3, **style)
+            ax.plot([], [], linestyle="none", markersize=7, label=str(variant), **style)
+        ax.legend(loc="lower right", fontsize=8)
+    ax.set_xlim(x_lo, x_hi)
+    ax.set_ylim(y_lo, peak * 3)
+    for ax in axes[1, :]:
+        ax.set_xlabel("Operational intensity (FLOPs / DRAM byte)")
+    for ax in axes[:, 0]:
+        ax.set_ylabel("Attained FLOPs / cycle")
+    fig.suptitle(f"Roofline — {n}×{n} GEMM (marker size = cache size, "
+                 f"{fmt_bytes(sizes[0])} → {fmt_bytes(sizes[-1])})",
+                 x=0.01, ha="left", fontsize=13, fontweight="bold")
     fig.tight_layout()
     fig.savefig(path)
     plt.close(fig)
@@ -329,19 +432,44 @@ def cmp_labels(cmp):
 
 
 TIMING_COLS = ("hit_latency_cycles", "miss_penalty_cycles", "dram_bandwidth_bytes_per_cycle")
+TENSOR_COLS = ("split_tensor_buffers", "weight_ways", "bypass_output", "stride_prefetch_enabled",
+               "prefetch_distance")
+BOOL_COLS = {"split_tensor_buffers", "bypass_output", "stride_prefetch_enabled"}
+PREFETCH_COLS = ("prefetches_issued", "prefetches_useful", "prefetch_accuracy", "prefetch_coverage",
+                 "prefetch_timeliness_cycles")
+# Settings recorded in run_info.json and diffed against the previous report.
+CONFIG_KEYS = (("cache_sizes", "line_size", "associativity", "policy", "matrix_sizes", "flush")
+               + TIMING_COLS + TENSOR_COLS + ("peak_flops_per_cycle",))
 
 
-def config_summary(df):
-    """Cache geometry settings that are constant across a run, or the set of values seen."""
+def config_summary(df, peak_flops):
+    """Run settings: each column's single value, or the sorted list of values seen."""
     out = {}
-    for col in ("line_size", "associativity", "policy") + TIMING_COLS:
+    for col in ("line_size", "associativity", "policy") + TIMING_COLS + TENSOR_COLS:
         vals = sorted(df[col].unique().tolist())
+        if col in BOOL_COLS:
+            vals = sorted({bool(v) for v in vals})
         out[col] = vals[0] if len(vals) == 1 else vals
     out["cache_sizes"] = sorted(int(s) for s in df["cache_size"].unique())
     out["matrix_sizes"] = sorted(int(s) for s in df["matrix_size"].dropna().unique())
     out["flush"] = bool(df["flush_at_end"].astype(bool).any())
     out["traces"] = int(df["trace_name"].nunique())
+    out["peak_flops_per_cycle"] = peak_flops
     return out
+
+
+def tensor_options(cfg):
+    """One-line description of the simulator's tensor-partitioning and prefetch settings."""
+    def on(k):  # a list means the setting varied across rows: on for some of them
+        return cfg[k] is True or isinstance(cfg[k], list)
+    opts = []
+    if on("split_tensor_buffers"):
+        opts.append(f"split buffers ({cfg['weight_ways']} weight ways)")
+    if on("bypass_output"):
+        opts.append("bypass output")
+    if on("stride_prefetch_enabled"):
+        opts.append(f"stride prefetch (distance {cfg['prefetch_distance']})")
+    return ", ".join(opts) or "none"
 
 
 # --- Markdown helpers --------------------------------------------------------------
@@ -398,6 +526,9 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
     L.append(f"- Timing (from the simulator): {cfg['hit_latency_cycles']}-cycle hit, "
              f"{cfg['miss_penalty_cycles']}-cycle miss penalty, "
              f"{cfg['dram_bandwidth_bytes_per_cycle']} B/cycle DRAM bandwidth")
+    L.append(f"- Tensor options: {tensor_options(cfg)}")
+    L.append(f"- Roofline compute peak (assumed; the simulator models no compute): "
+             f"{cfg['peak_flops_per_cycle']:g} FLOPs/cycle")
     for k, v in info.get("meta", {}).items():
         L.append(f"- {k}: `{v}`")
     L.append("")
@@ -405,8 +536,7 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
     if cmp is not None:
         L += [f"## Change vs previous report (`{prev_dir.name}`)", ""]
         diffs = [f"{k}: {prev_info['config'].get(k)} → {cfg.get(k)}"
-                 for k in ("cache_sizes", "line_size", "associativity", "policy", "matrix_sizes", "flush")
-                 + TIMING_COLS
+                 for k in CONFIG_KEYS
                  if prev_info and prev_info["config"].get(k) != cfg.get(k)]
         for k in sorted(set(info.get("meta", {})) | set((prev_info or {}).get("meta", {}))):
             a, b = (prev_info or {}).get("meta", {}).get(k), info.get("meta", {}).get(k)
@@ -444,6 +574,8 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
                 L += ["", f"{word}: " + ", ".join(sorted(set(s["label"])))]
         L.append("")
 
+    prefetch = bool(df["stride_prefetch_enabled"].astype(bool).any())
+    bypass = bool(df["bypass_output"].astype(bool).any())
     for n in cfg["matrix_sizes"]:
         sub = df[df["matrix_size"] == n]
         L += [f"## {n}×{n} GEMM", ""]
@@ -471,6 +603,11 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
                   md_table(pivot(g, "dram_bytes", 1 / 1024, "variant")), "",
                   "Cycles per line access:", "",
                   md_table(pivot(g, "cycles_per_access", 1, "variant"), "{:.2f}"), ""]
+            if prefetch:
+                L += ["Prefetch accuracy (%, useful ÷ issued):", "",
+                      md_table(pivot(g, "prefetch_accuracy", 100, "variant")), "",
+                      "Prefetch coverage (%, misses avoided by useful prefetches):", "",
+                      md_table(pivot(g, "prefetch_coverage", 100, "variant")), ""]
         big = max(cfg["cache_sizes"])
         s = sub[sub["cache_size"] == big].set_index("label").reindex(label_order(sub))
         t = pd.DataFrame({
@@ -484,14 +621,31 @@ def build_summary(df, info, cmp, prev_dir, prev_info, charts):
             "FLOP / DRAM byte": s["flops_per_dram_byte"],
             "cycles / access": s["cycles_per_access"],
             "stall %": s["stall_share"] * 100,
+            "FLOP / cycle": s["attained_flops_per_cycle"],
         })
+        if bypass:
+            t["bypassed KB"] = s["bypassed_bytes"] / 1024
+        if prefetch:
+            t["prefetches issued"] = s["prefetches_issued"].astype(float)
+            t["pf accuracy %"] = s["prefetch_accuracy"] * 100
+            t["pf coverage %"] = s["prefetch_coverage"] * 100
+            t["pf timeliness (cycles)"] = s["prefetch_timeliness_cycles"]
         t.index.name = "trace"
         L += [f"### Detail at {fmt_bytes(big)}", "",
               "Miss shares are % of misses. *traffic / min* is DRAM bytes read ÷ compulsory-only traffic "
               "(1.0 = every line fetched exactly once). *cycles / access* and *stall %* (share of cycles "
-              "spent waiting on memory) come from the simulator's cycle count.", "", md_table(t, "{:.2f}"), ""]
+              "spent waiting on memory) come from the simulator's cycle count. *FLOP / cycle* is 2N³ ÷ total "
+              "cycles, the roofline's y-axis." + (" *bypassed KB* is output traffic sent straight to DRAM."
+                                                  if bypass else "")
+              + (" Prefetch timeliness is the mean lead at first demand use: positive = early, "
+                 "negative = the demand waited." if prefetch else ""), "", md_table(t, "{:.2f}"), ""]
 
-    L += ["## Charts", ""]
+    L += ["## Charts", "",
+          "The roofline's compute peak is an assumption (`--peak-flops`): the simulator models no "
+          "compute. Attained FLOPs/cycle counts every cycle the simulator charges, including a "
+          f"{cfg['hit_latency_cycles']}-cycle lookup per cache-line access, and GEMM makes roughly one "
+          "line access per FLOP, so even a perfect cache stays near 1 FLOP/cycle, well under the peak.",
+          ""]
     for c in charts:
         L += [f"![{c.stem}](charts/{c.name})", ""]
     L += ["All rows with derived metrics are in `metrics.csv`.", ""]
@@ -517,9 +671,13 @@ def main(argv=None):
     cmp_group.add_argument("--compare", metavar="DIR", help="report directory to compare against "
                            "(default: the most recent earlier report)")
     cmp_group.add_argument("--no-compare", action="store_true", help="skip the comparison")
+    parser.add_argument("--peak-flops", type=float, default=16.0, metavar="F",
+                        help="assumed compute peak in FLOPs/cycle for the roofline (default: %(default)s)")
     parser.add_argument("--meta", action="append", metavar="KEY=VALUE",
                         help="extra run settings to record (repeatable); the pipeline passes its options here")
     args = parser.parse_args(argv)
+    if not args.peak_flops > 0:
+        parser.error("--peak-flops must be positive")
     # Console output uses ×, Δ and —; Windows pipes default to cp1252, which can't encode Δ.
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -531,12 +689,17 @@ def main(argv=None):
     raw = pd.read_csv(results)
     if raw.empty:
         raise SystemExit(f"error: {results} has no rows.")
-    missing = [c for c in ("total_cycles", "memory_stall_cycles", "flush_at_end") + TIMING_COLS
-               if c not in raw]
+    missing = [c for c in ("total_cycles", "memory_stall_cycles", "flush_at_end", "bypassed_bytes")
+               + TIMING_COLS + TENSOR_COLS + PREFETCH_COLS if c not in raw]
     if missing:
         raise SystemExit(f"error: {results} has no {', '.join(missing)} columns; it was written by an "
                          "older simulator. Rerun the pipeline (make pipeline).")
     df = add_metrics(raw)
+    dup = df[df.duplicated(["trace_name", "cache_size"], keep=False)]
+    if not dup.empty:
+        raise SystemExit(f"error: {results} has more than one row for the same trace and cache size "
+                         f"(e.g. {dup['trace_name'].iloc[0]} at {dup['cache_size'].iloc[0]} B). Tables would "
+                         "average them. Report each simulator configuration separately and use --compare.")
     unknown = df[df["matrix_size"].isna()]["trace_name"].unique()
     if len(unknown):
         print(f"warning: unrecognised trace names left out of charts and tables: {', '.join(unknown)}",
@@ -557,7 +720,7 @@ def main(argv=None):
         "created": now.isoformat(timespec="seconds"),
         "results_source": str(results),
         "git": git_info(),
-        "config": config_summary(df),
+        "config": config_summary(df, args.peak_flops),
         "meta": parse_meta(args.meta),
     }
     if args.label:
@@ -591,7 +754,10 @@ def main(argv=None):
                 known, n, "cycles_per_access", "Cycles per line access", "Cycles per access vs cache size", p)),
             (f"hit_rate_heatmap_N{n}.png", lambda p: chart_heatmap(known, n, p)),
             (f"miss_breakdown_N{n}.png", lambda p: chart_miss_breakdown(known, n, p)),
+            (f"roofline_N{n}.png", lambda p: chart_roofline(known, n, args.peak_flops, p)),
         ]
+        if known["stride_prefetch_enabled"].astype(bool).any():
+            specs.append((f"prefetch_N{n}.png", lambda p: chart_prefetch(known, n, p)))
         for fname, draw in specs:
             draw(out / "charts" / fname)
             charts.append(out / "charts" / fname)

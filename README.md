@@ -146,6 +146,7 @@ This is a trace-driven cache and memory-system model, not a cycle-accurate CPU s
 .venv/bin/python report.py --label baseline                  # output/reports/<timestamp>_baseline/
 .venv/bin/python report.py --compare output/reports/<dir>    # compare with a specific report
 .venv/bin/python report.py --no-compare
+.venv/bin/python report.py --peak-flops 32                  # assumed compute peak for the roofline
 .venv/bin/python report.py --help                            # all options
 ```
 
@@ -153,13 +154,17 @@ Each report directory contains:
 
 | File | Contents |
 |---|---|
-| `summary.md` | Run settings, changes since the previous report, best and worst traces per cache size, per-experiment tables (loop order, layout, precision, tiling), and a detail table for the largest cache |
-| `charts/*.png` | Hit rate, DRAM traffic and cycles per access vs cache size per experiment, hit-rate heatmap, 3C miss breakdown, and hit-rate change vs the previous report |
-| `metrics.csv` | Every result row plus derived metrics (hit rates, miss shares, DRAM traffic vs the compulsory-only minimum, FLOPs per DRAM byte, cycles per access, share of cycles stalled on memory) |
+| `summary.md` | Run settings, changes since the previous report, best and worst traces per cache size, per-experiment tables (loop order, layout, precision, tiling), and a detail table for the largest cache. With `--bypass-output` or `--prefetch`, also bypassed bytes and prefetch accuracy, coverage and timeliness |
+| `charts/*.png` | Hit rate, DRAM traffic and cycles per access vs cache size per experiment, hit-rate heatmap, 3C miss breakdown, roofline, prefetcher efficiency (only with `--prefetch`), and hit-rate change vs the previous report |
+| `metrics.csv` | Every result row plus derived metrics (hit rates, miss shares, DRAM traffic vs the compulsory-only minimum, FLOPs per DRAM byte, cycles per access, share of cycles stalled on memory, attained FLOPs per cycle) |
 | `comparison.csv` | Per trace × cache size deltas vs the previous report |
 | `results.csv`, `run_info.json` | The raw simulator output and run settings (git commit, cache geometry, pipeline options), used by later comparisons |
 
 Cycle figures come from the simulator's `total_cycles` and `memory_stall_cycles`, which already include hit latency, miss penalty, DRAM bandwidth, write-backs and late prefetches. To change the timing model, pass the simulator's timing options through `SIM_ARGS`.
+
+The roofline plots attained FLOPs per cycle (2N³ / `total_cycles`) against FLOPs per DRAM byte, under the ceiling `min(peak, DRAM bandwidth × intensity)`. The simulator models no compute, so the peak is an assumption set with `--peak-flops` (default 16 FLOPs/cycle). Because every cache-line access costs at least the hit latency and GEMM makes about one line access per FLOP, points stay near or below 1 FLOP/cycle even with a perfect cache.
+
+One results file must hold one simulator configuration: `report.py` stops if a trace and cache size appear more than once. To compare configurations (for example prefetch off vs on), run the pipeline once per configuration; the second report's summary lists the changed settings, including the tensor and prefetch options.
 
 ### Trace format
 
