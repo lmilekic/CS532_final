@@ -206,7 +206,14 @@ def generate_trace(n, spec, out_dir):
     """Write the n x n trace described by spec (generate_memory_trace options); return its path."""
     spec = {"tile_size": 16, **spec}
     path = Path(out_dir) / trace_filename(n, **spec)
-    generate_memory_trace(M=n, N=n, K=n, filename=path, **spec)
+    # Write to a temp name and rename, so an interrupted run never leaves a truncated trace
+    # that looks complete (and newer than trace_gen.py) to the next sweep.
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        generate_memory_trace(M=n, N=n, K=n, filename=tmp, **spec)
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
     return path
 
 

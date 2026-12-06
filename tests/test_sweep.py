@@ -3,6 +3,8 @@
 Run from the repo root: .venv/bin/python -m pytest tests/test_sweep.py
 """
 
+from pathlib import Path
+
 import report
 import trace_gen
 
@@ -170,3 +172,45 @@ def test_analyze_skips_unknown_experiment(tmp_path, capsys):
     summary = sa.analyze(d)
     assert "## sw_vs_hw" in summary.read_text(encoding="utf-8")
     assert "retired" in capsys.readouterr().err
+
+
+# --- Final-review fixes ----------------------------------------------------------
+
+def test_interrupted_generation_leaves_no_trace(tmp_path, monkeypatch):
+    def partial_then_fail(filename, **kwargs):
+        Path(filename).write_bytes(b"\0" * 32)
+        raise KeyboardInterrupt
+    monkeypatch.setattr(trace_gen, "generate_memory_trace", partial_then_fail)
+    with pytest.raises(KeyboardInterrupt):
+        trace_gen.generate_trace(16, {}, tmp_path)
+    assert not (tmp_path / "gemm_16_ijk_row_major_fp32.bin").exists()
+
+
+def test_best_reports_ties():
+    assert sa.best(pd.Series([1072.0, 1072.0, 1072.0], index=[16, 32, 64])) == "no difference"
+    assert sa.best(pd.Series([135.6, 135.7, 140.0], index=[16, 32, 64])) == 16
+    assert sa.best(pd.Series([300.0, 100.0, 101.0], index=[16, 32, 64])) == 32
+
+
+def _sw_vs_hw_frame():
+    base = dict(n=64, order="ijk", layout="row_major", precision="fp32", tile=0)
+    int4 = {**base, "precision": "int4", "label": "ijk row_major int4"}
+    rows = [{**base, "label": "ijk row_major fp32", "hw_change": "baseline", "dram_bytes": 1000.0},
+            {**base, "label": "ijk row_major fp32", "hw_change": "2× line", "dram_bytes": 1997.0},
+            {**int4, "hw_change": "baseline", "dram_bytes": 2.0},
+            {**int4, "hw_change": "2× line", "dram_bytes": 2.0}]
+    df = pd.DataFrame(rows)
+    df["memory_stall_cycles"] = df["dram_bytes"]
+    return df
+
+
+def test_best_pair_no_better_than_single_says_so():
+    text = "\n".join(sa.notes_sw_vs_hw(_sw_vs_hw_frame()))
+    assert "no pair beats ijk row_major int4 alone" in text
+    assert "int4 + 2× line" not in text
+
+
+def test_summary_uses_reduction_convention():
+    text = "\n".join(sa.notes_sw_vs_hw(_sw_vs_hw_frame()))
+    assert "reduction 99.8%" in text   # int4: 1000 → 2 bytes
+    assert "-99.7" in text and "positive = less" in text  # the table says which way is better

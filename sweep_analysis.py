@@ -75,6 +75,17 @@ def reductions(df, metric):
     return r.astype({"value": float, "reduction": float})
 
 
+TIE_TOLERANCE = 0.01
+
+
+def best(values, tol=TIE_TOLERANCE):
+    """Index of the smallest value, or "no difference" if every value is within tol of it."""
+    lo = values.min()
+    if (values <= lo * (1 + tol)).all():
+        return "no difference"
+    return values.idxmin()
+
+
 def diminishing_table(xs, values, fmt_x=str):
     """Markdown rows: each step, its value and its marginal gain; plus the knee sentence."""
     gains = marginal_gains(list(values))
@@ -154,21 +165,30 @@ def notes_sw_vs_hw(df):
         lines += [f"**{n}×{n}**", ""]
         for metric, name in [("dram_bytes", "DRAM bytes"), ("memory_stall_cycles", "memory stall cycles")]:
             r = reductions(sub, metric)
-            for kind, what in [("software", "single software"), ("hardware", "single hardware"),
-                               ("combo", "pair")]:
+            singles = r[r["kind"].isin(["software", "hardware"])]
+            for kind, what in [("software", "single software"), ("hardware", "single hardware")]:
                 k = r[r["kind"] == kind]
-                if k.empty:
-                    continue
-                best = k.loc[k["reduction"].idxmax()]
-                lines.append(f"- Largest {what} gain ({name}): {_bar_label(best)}, "
-                             f"{-best['reduction']:+.1%}" if kind != "combo" else
-                             f"- Best pair ({name}): {_bar_label(best)}, {-best['reduction']:+.1%}")
+                if not k.empty:
+                    best_row = k.loc[k["reduction"].idxmax()]
+                    lines.append(f"- Largest {what} gain ({name}): {_bar_label(best_row)}, "
+                                 f"reduction {best_row['reduction']:.1%}")
+            combos = r[r["kind"] == "combo"]
+            if combos.empty or singles.empty:
+                continue
+            pair, single = combos.loc[combos["reduction"].idxmax()], singles.loc[singles["reduction"].idxmax()]
+            # Compare remaining traffic, not reductions: 99.8% vs 99.9% is a 2× difference.
+            if pair["value"] >= single["value"] * (1 - TIE_TOLERANCE):
+                lines.append(f"- Best pair ({name}): no pair beats {_bar_label(single)} alone")
+            else:
+                lines.append(f"- Best pair ({name}): {_bar_label(pair)}, reduction {pair['reduction']:.1%} "
+                             f"({single['value'] / pair['value']:.1f}× less than {_bar_label(single)} alone)")
         lines.append("")
         r = reductions(sub, "dram_bytes")
         t = r.pivot_table(index="label", columns="hw_change", values="reduction") * 100
         hw_order = [h for h in EXPERIMENTS["sw_vs_hw"].hw(n) if h["hw_change"] in t.columns]
         t = t[[h["hw_change"] for h in hw_order]].reindex([l for l in label_order(sub) if l in t.index])
-        lines += ["DRAM-byte reduction vs naive baseline (%):", "", md_table(t), ""]
+        lines += ["DRAM-byte reduction vs naive baseline (%, positive = less traffic; negative = more):", "",
+                  md_table(t), ""]
     return lines
 
 
@@ -370,11 +390,16 @@ def notes_line_size(df):
         base = _at_baseline_cache(df, n)
         t = base.pivot_table(index="label", columns="line_size", values="dram_bytes") / 1024
         t = t.reindex([l for l in label_order(base) if l in t.index])
+        stalls = base.pivot_table(index="label", columns="line_size", values="memory_stall_cycles")
+
+        def fmt(b):
+            return b if isinstance(b, str) else f"{b} B"
+        picks = [f"{label}: traffic → {fmt(best(t.loc[label]))}, stalls → {fmt(best(stalls.loc[label]))}"
+                 for label in t.index]
         t.columns = [f"{c} B" for c in t.columns]
-        best = {label: t.columns[int(row.values.argmin())] for label, row in t.iterrows()}
         lines += [f"**{n}×{n}** at {fmt_bytes(baseline_cache(n))}: DRAM traffic (KB) by line size", "",
-                  md_table(t), "", "Lowest-traffic line size: "
-                  + ", ".join(f"{label} → {b}" for label, b in best.items()) + ".", ""]
+                  md_table(t), "", f"Best line size (\"no difference\" = all within {TIE_TOLERANCE:.0%}):", ""]
+        lines += [f"- {p}" for p in picks] + [""]
     return lines
 
 
@@ -509,14 +534,14 @@ def notes_prefetch(df):
             stalls = list(v["memory_stall_cycles"])
             k = knee(marginal_gains(stalls))
             rows.append({"trace": label,
-                         "stall change, best distance %": (v["memory_stall_cycles"].min() / v.loc[0, "memory_stall_cycles"] - 1) * 100,
-                         "DRAM change at best %": (v.loc[v["memory_stall_cycles"].idxmin(), "dram_bytes"] / v.loc[0, "dram_bytes"] - 1) * 100,
+                         "stall reduction at best distance %": (1 - v["memory_stall_cycles"].min() / v.loc[0, "memory_stall_cycles"]) * 100,
+                         "DRAM reduction at best %": (1 - v.loc[v["memory_stall_cycles"].idxmin(), "dram_bytes"] / v.loc[0, "dram_bytes"]) * 100,
                          "best distance": str(int(v["memory_stall_cycles"].idxmin())) if v["memory_stall_cycles"].idxmin() else "off",
                          "accuracy % (d=2)": v.loc[2, "prefetch_accuracy"] * 100 if 2 in v.index else float("nan"),
                          "coverage % (d=2)": v.loc[2, "prefetch_coverage"] * 100 if 2 in v.index else float("nan"),
                          "gains <10% after": ("off" if k == 0 else str(int(v.index[k]))) if k is not None else "—"})
         t = pd.DataFrame(rows).set_index("trace")
-        lines += [f"**{n}×{n}** at {fmt_bytes(baseline_cache(n))} (changes are vs prefetch off; negative is better)",
+        lines += [f"**{n}×{n}** at {fmt_bytes(baseline_cache(n))} (reductions vs prefetch off; positive = better, negative = worse)",
                   "", md_table(t), ""]
         silent = [l for l in label_order(base)
                   if base[(base["label"] == l) & (base["distance"] > 0)]["prefetches_issued"].sum() == 0]
@@ -579,8 +604,9 @@ def notes_precision_line(df):
     for n in _sizes(df):
         sub = df[df["n"] == n]
         t = sub.pivot_table(index="precision", columns="line_size", values="dram_bytes")
+        picks = [(p, best(t.loc[p])) for p in PRECISIONS if p in t.index]
         lines.append(f"- {n}×{n}: lowest-traffic line size per precision: "
-                     + ", ".join(f"{p} → {int(t.loc[p].idxmin())} B" for p in PRECISIONS if p in t.index) + ".")
+                     + ", ".join(f"{p} → {b if isinstance(b, str) else f'{b} B'}" for p, b in picks) + ".")
     return lines + [""]
 
 
