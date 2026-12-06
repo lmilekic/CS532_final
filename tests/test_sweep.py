@@ -122,3 +122,48 @@ def test_sim_failure_leaves_no_results(tmp_path, monkeypatch):
     with pytest.raises(SystemExit):
         sweep.run_sweep(["layout_order"], [16], out_root=tmp_path)
     assert not list(tmp_path.glob("*/results.csv*"))
+
+
+# --- Analysis (sweep_analysis) -------------------------------------------------
+
+import sweep_analysis as sa  # noqa: E402
+
+
+def test_marginal_gains_and_knee():
+    g = sa.marginal_gains([100, 50, 40, 38])
+    assert g == pytest.approx([0.5, 0.2, 0.05])
+    assert sa.knee(g) == 2
+    assert sa.knee([0.5, 0.3]) is None
+
+
+def test_knee_ignores_plateau_before_a_drop():
+    # A flat stretch (still thrashing) followed by a big gain is not diminishing returns.
+    assert sa.knee([0.02, 0.9, 0.05, 0.01]) == 2
+    assert sa.knee([0.02, 0.9]) is None
+
+
+def test_reductions_kinds():
+    base = dict(n=64, order="ijk", layout="row_major", precision="fp32", tile=0)
+    df = pd.DataFrame([
+        {**base, "label": "ijk row_major fp32", "hw_change": "baseline", "dram_bytes": 100},
+        {**base, "label": "ijk row_major fp32", "hw_change": "2× cache", "dram_bytes": 80},
+        {**base, "label": "tiled T=16", "order": "tiled", "tile": 16, "hw_change": "baseline", "dram_bytes": 30},
+        {**base, "label": "tiled T=16", "order": "tiled", "tile": 16, "hw_change": "2× cache", "dram_bytes": 25},
+    ])
+    r = sa.reductions(df, "dram_bytes").set_index(["label", "hw_change"])
+    assert r.loc[("ijk row_major fp32", "baseline"), "kind"] == "baseline"
+    assert r.loc[("ijk row_major fp32", "2× cache"), "kind"] == "hardware"
+    assert r.loc[("tiled T=16", "baseline"), "kind"] == "software"
+    assert r.loc[("tiled T=16", "2× cache"), "reduction"] == pytest.approx(0.75)
+    assert r.loc[("tiled T=16", "2× cache"), "kind"] == "combo"
+
+
+@needs_sim
+def test_analyze_skips_unknown_experiment(tmp_path, capsys):
+    d = sweep.run_sweep(["sw_vs_hw"], [16], out_root=tmp_path, label="t")
+    df = pd.read_csv(d / "results.csv")
+    df.loc[0, "experiment"] = "retired"
+    df.to_csv(d / "results.csv", index=False)
+    summary = sa.analyze(d)
+    assert "## sw_vs_hw" in summary.read_text(encoding="utf-8")
+    assert "retired" in capsys.readouterr().err

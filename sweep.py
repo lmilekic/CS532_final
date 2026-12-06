@@ -153,10 +153,14 @@ def run_sweep(names, sizes, out_root=Path("output/sweeps"), label=None, jobs=Non
     out_root = Path(out_root)
     trace_dir = out_root / "traces"
     rows, skipped = expand_jobs(names, sizes, trace_dir)
-    for s in skipped:
+    counts = {}
+    for s in skipped:  # one warning per experiment and setting, not per trace
         st = s["settings"]
-        print(f"warning: {s['experiment']}: skipping {st['size']} B / {st['line']} B lines / "
-              f"{st['assoc']}-way for {s['trace'].name} ({s['reason']})", file=sys.stderr)
+        k = (s["experiment"], s["n"], st["size"], st["line"], st["assoc"], s["reason"])
+        counts[k] = counts.get(k, 0) + 1
+    for (exp, n, size, line, assoc, reason), count in counts.items():
+        print(f"warning: {exp}: skipping {size} B / {line} B lines / {assoc}-way at {n}×{n} "
+              f"({reason}; {count} runs)", file=sys.stderr)
     if not rows:
         raise SystemExit("error: no valid simulator runs for these experiments and sizes.")
     generated = ensure_traces(rows, trace_dir, jobs)
