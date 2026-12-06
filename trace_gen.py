@@ -189,22 +189,46 @@ def generate_memory_trace(
     return counts
 
 
+def trace_filename(n, order="ijk", layout="row_major", precision="fp32", tiled=False, tile_size=16):
+    """Filename for an n x n GEMM trace with the given generate_memory_trace options.
+
+    Tiled traces ignore `order`; their blocked layout uses the tile size as block size.
+    Plain tiled row_major/fp32 traces keep the short name gemm_<n>_tiled_tile<T>.bin.
+    """
+    if not tiled:
+        return f"gemm_{n}_{order}_{layout}_{precision}.bin"
+    if layout == "row_major" and precision == "fp32":
+        return f"gemm_{n}_tiled_tile{tile_size}.bin"
+    return f"gemm_{n}_tiled_tile{tile_size}_{layout}_{precision}.bin"
+
+
+def generate_trace(n, spec, out_dir):
+    """Write the n x n trace described by spec (generate_memory_trace options); return its path."""
+    spec = {"tile_size": 16, **spec}
+    path = Path(out_dir) / trace_filename(n, **spec)
+    generate_memory_trace(M=n, N=n, K=n, filename=path, **spec)
+    return path
+
+
 def trace_configs(matrix_size):
     """Yield (filename, generate_memory_trace kwargs) for the exported trace set."""
     n = matrix_size
     base = {"M": n, "N": n, "K": n}
 
+    def config(**spec):
+        return trace_filename(n, **spec), {**base, **spec}
+
     for order in LOOP_ORDERS:
-        yield f"gemm_{n}_{order}_row_major_fp32.bin", {**base, "order": order}
+        yield config(order=order)
 
     for layout in MEMORY_LAYOUTS:
-        yield f"gemm_{n}_ijk_{layout}_fp32.bin", {**base, "layout": layout, "tile_size": 16}
+        yield config(layout=layout, tile_size=16)
 
     for precision in PRECISIONS:
-        yield f"gemm_{n}_ijk_row_major_{precision}.bin", {**base, "precision": precision}
+        yield config(precision=precision)
 
     for tile in get_tile_sizes(n):
-        yield f"gemm_{n}_tiled_tile{tile}.bin", {**base, "tile_size": tile, "tiled": True}
+        yield config(tile_size=tile, tiled=True)
 
 
 def generate_all(out_dir="output/traces", matrix_sizes=(32,)):

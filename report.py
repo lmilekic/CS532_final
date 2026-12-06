@@ -43,6 +43,7 @@ from trace_gen import LOOP_ORDERS, MEMORY_LAYOUTS, PRECISIONS  # noqa: E402
 
 TRACE_RE = re.compile(
     r"gemm_(?P<n>\d+)_(?:tiled_tile(?P<tile>\d+)"
+    r"(?:_(?P<tlayout>row_major|col_major|blocked)_(?P<tprecision>\w+?))?"
     r"|(?P<order>[ijk]{3})_(?P<layout>row_major|col_major|blocked)_(?P<precision>\w+?))\.bin$"
 )
 BASELINE = {"order": "ijk", "layout": "row_major", "precision": "fp32", "tile": 0}
@@ -57,6 +58,8 @@ def parse_trace(path):
                 "layout": None, "precision": None, "tile": None}
     if m["tile"]:
         dims = {**BASELINE, "order": "tiled", "tile": int(m["tile"])}
+        if m["tlayout"]:  # tiled layout/precision combination, e.g. tiled_tile16_col_major_fp32
+            dims.update(layout=m["tlayout"], precision=m["tprecision"])
     else:
         dims = {"order": m["order"], "layout": m["layout"],
                 "precision": m["precision"], "tile": 0}
@@ -68,6 +71,8 @@ def short_name(row):
     if pd.isna(row["order"]):
         return row["trace_name"]
     if row["order"] == "tiled":
+        if (row["layout"], row["precision"]) != (BASELINE["layout"], BASELINE["precision"]):
+            return f"tiled T={int(row['tile'])} {row['layout']} {row['precision']}"
         return f"tiled T={int(row['tile'])}"
     return f"{row['order']} {row['layout']} {row['precision']}"
 
@@ -93,8 +98,8 @@ GROUPS = {
     },
     "Tiling": {
         "variants": None,  # untiled first, then tile sizes ascending
-        "member": lambda r: (r["order"] == "ijk" and r["layout"] == "row_major"
-                             and r["precision"] == "fp32") or r["order"] == "tiled",
+        "member": lambda r: r["layout"] == "row_major" and r["precision"] == "fp32"
+        and r["order"] in ("ijk", "tiled"),
         "variant": lambda r: f"tile {int(r['tile'])}" if r["order"] == "tiled" else "untiled (ijk)",
     },
 }
