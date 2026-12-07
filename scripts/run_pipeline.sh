@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # End-to-end pipeline:
-#   1. Stage 1: run trace_gen.py to generate traces in TRACE_DIR
+#   1. Stage 1: run mlcache.trace_gen to generate traces in TRACE_DIR
 #   2. Build and unit-test the Stage 2 cache simulator
 #   3. Run every trace through the simulator for each cache size
 #   4. Collect all results into output/results.csv
-#   5. Run report.py: tables + charts in a timestamped output/reports/ directory
+#   5. Run mlcache.report: tables + charts in a timestamped output/reports/ directory
 set -euo pipefail
 
 usage() {
@@ -28,7 +28,7 @@ Environment:
   REPORTS_DIR  Report directory (default: "output/reports")
   REPORT_LABEL Suffix for the report directory name, e.g. "assoc4"
 
-trace_gen.py and report.py always run with the .venv Python (create it with 'make setup').
+mlcache.trace_gen and mlcache.report always run with the .venv Python (create it with 'make setup').
 EOF
 }
 
@@ -102,14 +102,14 @@ if (( run_traces )); then
     # Clear old traces so stale files from a previous configuration aren't simulated.
     rm -f "$TRACE_DIR"/*.bin
     # shellcheck disable=SC2086
-    "$VENV_PYTHON" trace_gen.py --out-dir "$TRACE_DIR" $TRACE_ARGS
+    "$VENV_PYTHON" -m mlcache.trace_gen --out-dir "$TRACE_DIR" $TRACE_ARGS
 fi
 
 shopt -s nullglob
 traces=("$TRACE_DIR"/*.bin)
 if (( ${#traces[@]} == 0 )); then
     if (( run_traces )); then
-        echo "Error: trace_gen.py ran but wrote no traces to $TRACE_DIR." >&2
+        echo "Error: mlcache.trace_gen ran but wrote no traces to $TRACE_DIR." >&2
     else
         echo "Error: no traces found in $TRACE_DIR. Run without --skip-traces." >&2
     fi
@@ -195,5 +195,5 @@ if (( run_report )); then
         report_flags+=(--meta "TRACE_ARGS=(reused existing traces)")
     fi
     [[ -n "$REPORT_LABEL" ]] && report_flags+=(--label "$REPORT_LABEL")
-    "$VENV_PYTHON" report.py "${report_flags[@]}"
+    "$VENV_PYTHON" -m mlcache.report "${report_flags[@]}"
 fi

@@ -2,9 +2,18 @@
 
 Memory behavior of ML kernels: how GEMM loop order, data layout, precision and tiling, plus convolution channel counts and activation layout, affect cache behavior.
 
-- **Stage 1** (`trace_gen.py`, `conv_kernel.py`): generates binary memory-access traces for GEMM variants and single- and multi-channel valid 2D convolution into `output/traces/`. `Systems_project_Section_1.ipynb` is the exploration notebook behind it; it imports the Python kernel and trace-generation modules and adds correctness checks, visualizations and experiments.
+- **Stage 1** (`mlcache/trace_gen.py`, `mlcache/conv_kernel.py`): generates binary memory-access traces for GEMM variants and single- and multi-channel valid 2D convolution into `output/traces/`. `notebooks/Systems_project_Section_1.ipynb` is the exploration notebook behind it; it imports the Python kernel and trace-generation modules and adds correctness checks, visualizations and experiments.
 - **Stage 2** (`src/`): C++ cache simulator that reads a trace and reports cache behavior, DRAM traffic, cycle estimates, and optional tensor partitioning and stride-prefetch metrics.
-- **Stage 3** (`report.py`): turns the simulator results into tables and charts in a timestamped report directory, compared against the previous run.
+- **Stage 3** (`mlcache/report.py`): turns the simulator results into tables and charts in a timestamped report directory, compared against the previous run.
+
+## Repository layout
+
+- `mlcache/` — Python trace generators, report tools, and sweep modules.
+- `src/` — C++ cache simulator.
+- `tests/` — Python and C++ tests.
+- `notebooks/` — Jupyter exploration notebook.
+- `scripts/` — setup and pipeline shell scripts.
+- `build/` and `output/` — generated build and experiment results.
 
 ## Prerequisites
 
@@ -53,11 +62,11 @@ In MSYS2 UCRT64, use `mingw32-make pipeline` if `make` is not installed (`mingw3
 
 This takes well under a minute and:
 
-1. Runs `trace_gen.py` to generate traces in `output/traces/` (replacing any old ones).
+1. Runs `mlcache.trace_gen` to generate traces in `output/traces/` (replacing any old ones).
 2. Builds the simulator and runs its unit tests.
 3. Simulates every trace at cache sizes of 512 B, 1 KB, 2 KB and 4 KB.
 4. Writes all results to **`output/results.csv`**, one row per trace × cache size.
-5. Runs `report.py`, which writes a report to **`output/reports/<timestamp>/`** and prints a hit-rate table, plus what changed since the previous report.
+5. Runs `mlcache.report`, which writes a report to **`output/reports/<timestamp>/`** and prints a hit-rate table, plus what changed since the previous report.
 
 Options (the environment variables also work with `make pipeline`):
 
@@ -102,9 +111,9 @@ make sweep
 ```sh
 make sweep SWEEP_ARGS="--sizes 64 128 --label writeup"    # the run for the write-up
 make sweep SWEEP_ARGS="--experiments sw_vs_hw prefetch"  # only some experiments
-.venv/bin/python sweep.py --list                         # list the experiments
-.venv/bin/python sweep.py --analyze output/sweeps/<dir>  # redo figures and summary only
-.venv/bin/python sweep.py --help                         # all options
+.venv/bin/python -m mlcache.sweep --list                         # list the experiments
+.venv/bin/python -m mlcache.sweep --analyze output/sweeps/<dir>  # redo figures and summary only
+.venv/bin/python -m mlcache.sweep --help                         # all options
 ```
 
 Each sweep directory holds:
@@ -118,9 +127,9 @@ Each sweep directory holds:
 
 **Baseline hardware**, used for every setting an experiment doesn't vary: 64 B lines, 8-way, LRU, no prefetch, default timing, and `--flush` always on, so dirty lines left at the end count as DRAM writes. Cache sizes scale with the matrix size N: experiments that sweep capacity use powers of two from N²/2 to 8·N² bytes (the fp32 footprint is 12·N²), and experiments that hold it fixed use 2·N². Combinations the simulator rejects (for example a 128 B line in a 512 B, 8-way cache) are skipped with a warning.
 
-Traces are shared between sweeps in `output/sweeps/traces/` and regenerated when `trace_gen.py` is newer than they are. Tiled traces with a blocked layout use the tile size as the block size.
+Traces are shared between sweeps in `output/sweeps/traces/` and regenerated when `mlcache/trace_gen.py` is newer than they are. Tiled traces with a blocked layout use the tile size as the block size.
 
-To add an experiment, add an `Experiment` to `EXPERIMENTS` in `sweep_experiments.py` (its traces and the hardware overrides it varies) and figure and note functions to `FIGURES` and `NOTES` in `sweep_analysis.py`.
+To add an experiment, add an `Experiment` to `EXPERIMENTS` in `mlcache/sweep_experiments.py` (its traces and the hardware overrides it varies) and figure and note functions to `FIGURES` and `NOTES` in `mlcache/sweep_analysis.py`.
 
 Known limitation: the simulator's stride prefetcher resets on repeated accesses to the same cache line, so it never triggers on unit-stride streams (the ikj and kij loop orders). The summary notes this where it applies.
 
@@ -132,7 +141,7 @@ Known limitation: the simulator's stride prefetcher resets on repeated accesses 
 | `make pipeline` | Full end-to-end run: traces → simulator → `output/results.csv` → report |
 | `make report` | Generate a report from the existing `output/results.csv` |
 | `make sweep` | Run the parameter-sweep experiments → `output/sweeps/<timestamp>/` (options via `SWEEP_ARGS`) |
-| `make traces` | Run only `trace_gen.py` (Stage 1) |
+| `make traces` | Run only `mlcache.trace_gen` (Stage 1) |
 | `make notebook` | Execute the notebook end to end; executed copy saved to `output/` |
 | `make` | Build the simulator (to `build/msys2-<environment>/` in MSYS2) |
 | `make test` | Build and run the C++ unit tests |
@@ -143,28 +152,28 @@ Known limitation: the simulator's stride prefetcher resets on repeated accesses 
 ### Trace generators (Stage 1)
 
 ```sh
-.venv/bin/python trace_gen.py                              # GEMM and convolution traces in output/traces/
-.venv/bin/python trace_gen.py --sizes 32 64 --out-dir some/dir
-.venv/bin/python trace_gen.py --sizes 32 64 128 --conv-sizes 32
-.venv/bin/python conv_kernel.py --sizes 32 64               # convolution traces only
-.venv/bin/python conv_kernel.py --sizes 32 --kernel-size 5 --precision fp16
+.venv/bin/python -m mlcache.trace_gen                              # GEMM and convolution traces in output/traces/
+.venv/bin/python -m mlcache.trace_gen --sizes 32 64 --out-dir some/dir
+.venv/bin/python -m mlcache.trace_gen --sizes 32 64 128 --conv-sizes 32
+.venv/bin/python -m mlcache.conv_kernel --sizes 32 64               # convolution traces only
+.venv/bin/python -m mlcache.conv_kernel --sizes 32 --kernel-size 5 --precision fp16
 ```
 
-GEMM trace configurations live in `trace_configs()` in `trace_gen.py`; that combined exporter also writes the legacy single-channel 1×1, 3×3 and 5×5 convolution traces and, when convolution size 32 is selected, curated multi-channel comparisons: Cin=4/8 with Cout=1 in NCHW, plus Cin=4/Cout=4 in NCHW and NHWC. `conv_kernel.py` contains the numeric kernel and reusable trace-generation functions; its standalone CLI writes the selected single-channel filter configuration. The multi-channel traces model valid CNN-style cross-correlation (no padding, stride 1, and no filter flip), with OIHW weights and one FP32 output write per output element. NCHW and NHWC use the same logical traversal, so the layout comparison changes physical addresses, not loop order. Input/weight trace precision does not change the FP32 reference arithmetic. All convolution traces use the existing binary format and tensor tags and can be passed directly to the Stage 2 simulator. The default GEMM cache ranges scale from 512 B–4 KB (N=32), 512 B–64 KB (N=64), to 512 B–256 KB (N=128); convolution sweeps 512 B–64 KB.
+GEMM trace configurations live in `trace_configs()` in `mlcache/trace_gen.py`; that combined exporter also writes the legacy single-channel 1×1, 3×3 and 5×5 convolution traces and, when convolution size 32 is selected, curated multi-channel comparisons: Cin=4/8 with Cout=1 in NCHW, plus Cin=4/Cout=4 in NCHW and NHWC. `mlcache/conv_kernel.py` contains the numeric kernel and reusable trace-generation functions; its standalone CLI writes the selected single-channel filter configuration. The multi-channel traces model valid CNN-style cross-correlation (no padding, stride 1, and no filter flip), with OIHW weights and one FP32 output write per output element. NCHW and NHWC use the same logical traversal, so the layout comparison changes physical addresses, not loop order. Input/weight trace precision does not change the FP32 reference arithmetic. All convolution traces use the existing binary format and tensor tags and can be passed directly to the Stage 2 simulator. The default GEMM cache ranges scale from 512 B–4 KB (N=32), 512 B–64 KB (N=64), to 512 B–256 KB (N=128); convolution sweeps 512 B–64 KB.
 
 ### Notebook
 
-The notebook imports the trace-generation code from `trace_gen.py` and the convolution kernel from `conv_kernel.py`, so change those files and use the notebook for exploring and validating them.
+The notebook imports the trace-generation code from `mlcache/trace_gen.py` and the convolution kernel from `mlcache/conv_kernel.py`, so change those files and use the notebook for exploring and validating them.
 
-To run it interactively, open `Systems_project_Section_1.ipynb` in VS Code or JupyterLab and select `.venv` as the kernel. Run all cells from the top, since later cells depend on earlier ones. A full run takes a few seconds. The notebook doesn't install packages itself; that's what `make setup` is for.
+To run it interactively, open `notebooks/Systems_project_Section_1.ipynb` in VS Code or JupyterLab and select `.venv` as the kernel. Run all cells from the top, since later cells depend on earlier ones. A full run takes a few seconds. The notebook doesn't install packages itself; that's what `make setup` is for.
 
-Before committing changes to the notebook, clear its outputs (in VS Code: "Clear All Outputs"; or `.venv/bin/python -m nbconvert --clear-output --inplace Systems_project_Section_1.ipynb`). Saved outputs include local file paths and make diffs noisy. To see a run's outputs, run `make notebook` and open `output/Systems_project_Section_1.executed.ipynb`.
+Before committing changes to the notebook, clear its outputs (in VS Code: "Clear All Outputs"; or `.venv/bin/python -m nbconvert --clear-output --inplace notebooks/Systems_project_Section_1.ipynb`). Saved outputs include local file paths and make diffs noisy. To see a run's outputs, run `make notebook` and open `output/Systems_project_Section_1.executed.ipynb`.
 
 It writes two sets of traces:
 
 | Directory | Contents |
 |---|---|
-| `output/traces/` | The final exported trace set (the same files `trace_gen.py` writes), including GEMM traces, legacy `conv_<size>_valid_<height>x<width>_<precision>.bin` traces, and multi-channel `conv_h<H>_w<W>_cin<Cin>_cout<Cout>_k<Kh>x<Kw>_<layout>_<precision>.bin` traces |
+| `output/traces/` | The final exported trace set (the same files `mlcache.trace_gen` writes), including GEMM traces, legacy `conv_<size>_valid_<height>x<width>_<precision>.bin` traces, and multi-channel `conv_h<H>_w<W>_cin<Cin>_cout<Cout>_k<Kh>x<Kw>_<layout>_<precision>.bin` traces |
 | `traces/` | Intermediate traces from the notebook's experiment sections, plus small test/validation files |
 
 Everything in `output/`, `traces/` and `build/` is generated and git-ignored.
@@ -197,12 +206,12 @@ This is a trace-driven cache and memory-system model, not a cycle-accurate CPU s
 ### Report (Stage 3)
 
 ```sh
-.venv/bin/python report.py                                   # reads output/results.csv
-.venv/bin/python report.py --label baseline                  # output/reports/<timestamp>_baseline/
-.venv/bin/python report.py --compare output/reports/<dir>    # compare with a specific report
-.venv/bin/python report.py --no-compare
-.venv/bin/python report.py --peak-flops 32                  # assumed compute peak for the roofline
-.venv/bin/python report.py --help                            # all options
+.venv/bin/python -m mlcache.report                                   # reads output/results.csv
+.venv/bin/python -m mlcache.report --label baseline                  # output/reports/<timestamp>_baseline/
+.venv/bin/python -m mlcache.report --compare output/reports/<dir>    # compare with a specific report
+.venv/bin/python -m mlcache.report --no-compare
+.venv/bin/python -m mlcache.report --peak-flops 32                  # assumed compute peak for the roofline
+.venv/bin/python -m mlcache.report --help                            # all options
 ```
 
 Each report directory contains:
@@ -219,7 +228,7 @@ Cycle figures come from the simulator's `total_cycles` and `memory_stall_cycles`
 
 The roofline-style plots show derived FLOPs per modeled cycle (2N³ / `total_cycles`) against derived FLOPs per DRAM byte, under the ceiling `min(peak, DRAM bandwidth × intensity)`. The simulator models no compute, so the peak is an assumption set with `--peak-flops` (default 16 FLOPs/cycle); these are cache-model comparisons, not measured compute throughput. Precision variants change modeled input/weight storage widths and trace addresses; the generator does not simulate FP16/INT8/INT4 arithmetic. Reported FLOPs count the workload's operations independent of storage precision.
 
-One results file must hold one simulator configuration: `report.py` stops if a trace and cache size appear more than once. To compare configurations (for example prefetch off vs on), run the pipeline once per configuration; the second report's summary lists the changed settings, including the tensor and prefetch options.
+One results file must hold one simulator configuration: `mlcache.report` stops if a trace and cache size appear more than once. To compare configurations (for example prefetch off vs on), run the pipeline once per configuration; the second report's summary lists the changed settings, including the tensor and prefetch options.
 
 ### Trace format
 
@@ -233,4 +242,4 @@ Each record is 16 bytes in little-endian byte order, matching the C++ `TraceEntr
 | `size` | u16 | Access size in bytes |
 | `tensor_tag` | u32 | 1 = A, 2 = B, 3 = C |
 
-In Python `struct` terms this is `"<QBBHI"`. If you change it, update both `RECORD_FORMAT` in `trace_gen.py` and `TraceEntry`.
+In Python `struct` terms this is `"<QBBHI"`. If you change it, update both `RECORD_FORMAT` in `mlcache/trace_gen.py` and `TraceEntry`.

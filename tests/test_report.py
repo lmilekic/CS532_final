@@ -2,7 +2,7 @@ import csv
 
 import pandas as pd
 
-from report import main
+from mlcache.report import main
 
 
 SIMULATOR_FIELDS = (
