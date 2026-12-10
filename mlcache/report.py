@@ -14,11 +14,11 @@ timestamped report directory under output/reports/, so runs can be compared:
 By default each report is compared with the most recent earlier one.
 
 Usage:
-    python report.py                         # report on output/results.csv
-    python report.py --label assoc4          # tag the directory name
-    python report.py --compare output/reports/2026-11-27_101500
-    python report.py --no-compare
-    python report.py --peak-flops 32         # assumed compute peak for the roofline
+    python -m mlcache.report                         # report on output/results.csv
+    python -m mlcache.report --label assoc4          # tag the directory name
+    python -m mlcache.report --compare output/reports/2026-11-27_101500
+    python -m mlcache.report --no-compare
+    python -m mlcache.report --peak-flops 32         # assumed compute peak for the roofline
 """
 
 import argparse
@@ -37,7 +37,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 import pandas as pd  # noqa: E402
 from matplotlib.colors import LinearSegmentedColormap  # noqa: E402
 
-from trace_gen import LOOP_ORDERS, MEMORY_LAYOUTS, PRECISIONS  # noqa: E402
+from .trace_gen import LOOP_ORDERS, MEMORY_LAYOUTS, PRECISIONS  # noqa: E402
 
 # --- Trace names -> experiment dimensions ------------------------------------
 

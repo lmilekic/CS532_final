@@ -5,9 +5,9 @@ needs (generate_memory_trace options) and the hardware settings it varies; every
 doesn't vary stays at the baseline below. To add an experiment, add an entry to EXPERIMENTS
 and a figure function to sweep_analysis.FIGURES.
 
-Hardware settings are dicts with keys size, line, assoc, policy and prefetch (0 = off,
-otherwise the prefetch distance in lines). An optional "hw_change" key names the change
-for the SW-vs-HW comparison.
+Hardware settings include cache geometry, policy, prefetch distance, tensor-way partitioning,
+output bypass, flush behavior, and timing overrides. An optional "hw_change" key labels a
+setting in comparisons.
 """
 
 import sys
@@ -15,10 +15,14 @@ from dataclasses import dataclass
 from itertools import product
 from typing import Callable
 
-from trace_gen import LOOP_ORDERS, MEMORY_LAYOUTS, PRECISIONS
+from .trace_gen import LOOP_ORDERS, MEMORY_LAYOUTS, PRECISIONS
 
 # Baseline hardware; the cache size depends on the matrix size (baseline_cache).
-BASELINE_HW = {"line": 64, "assoc": 8, "policy": "lru", "prefetch": 0}
+BASELINE_HW = {
+    "line": 64, "assoc": 8, "policy": "lru", "prefetch": 0,
+    "flush": True, "split_buffers": False, "bypass_output": False,
+    "hit_latency": 1, "miss_penalty": 100, "dram_bandwidth": 16,
+}
 TILES = [4, 8, 16, 32]
 LINES = [16, 32, 64, 128]
 
@@ -93,6 +97,39 @@ def sw_vs_hw_changes(n):
     return [{"hw_change": label, **override} for label, override in changes]
 
 
+def feature_traces(n):
+    return [
+        naive(),
+        tiled(16),
+        *multichannel_conv_traces(),
+    ]
+
+
+def multichannel_conv_traces():
+    return [
+        {
+            "trace_kind": "multichannel_conv",
+            "height": 32,
+            "width": 32,
+            "input_channels": 4,
+            "output_channels": 4,
+            "kernel_height": 3,
+            "kernel_width": 3,
+            "layout": layout,
+            "precision": "fp32",
+        }
+        for layout in ("nchw", "nhwc")
+    ]
+
+
+def timing_changes(n):
+    changes = [("baseline", {})]
+    changes += [(f"hit latency {value}", {"hit_latency": value}) for value in (2, 4)]
+    changes += [(f"miss penalty {value}", {"miss_penalty": value}) for value in (50, 200)]
+    changes += [(f"DRAM bandwidth {value}", {"dram_bandwidth": value}) for value in (8, 32)]
+    return [{"hw_change": label, **override} for label, override in changes]
+
+
 EXPERIMENTS = {e.name: e for e in [
     Experiment(
         "sw_vs_cache",
@@ -108,19 +145,19 @@ EXPERIMENTS = {e.name: e for e in [
     Experiment(
         "line_size",
         "How does line size trade spatial locality against cache pollution for each access pattern?",
-        lambda n: [naive(), order("ikj"), tiled(16)],
+        lambda n: [naive(), order("ikj"), tiled(16), *multichannel_conv_traces()],
         lambda n: grid(line=LINES, size=cache_sizes(n))),
     Experiment(
         "assoc_policy",
         "How many conflict misses does associativity remove, and does the replacement policy "
         "matter once associativity is 4 or more?",
-        lambda n: [naive(), tiled(16), order("ijk", "col_major")],
+        lambda n: [naive(), tiled(16), order("ijk", "col_major"), *multichannel_conv_traces()],
         lambda n: grid(assoc=[1, 2, 4, 8, 16], policy=["lru", "fifo", "random"])),
     Experiment(
         "prefetch",
         "How accurate, complete and timely is the stride prefetcher for each access pattern, "
         "and where does it help versus waste bandwidth?",
-        lambda n: [order(o) for o in LOOP_ORDERS] + [tiled(16)],
+        lambda n: [order(o) for o in LOOP_ORDERS] + [tiled(16), *multichannel_conv_traces()],
         lambda n: grid(prefetch=[0, 1, 2, 4], size=cache_sizes(n))),
     Experiment(
         "layout_order",
@@ -139,4 +176,28 @@ EXPERIMENTS = {e.name: e for e in [
         lambda n: [naive(), order("ikj"), order("ijk", "blocked"), {"precision": "int8"},
                    {"precision": "int4"}, tiled(16)],
         sw_vs_hw_changes),
+    Experiment(
+        "split_buffers",
+        "How does reserving cache ways for weights affect traffic and stalls?",
+        feature_traces,
+        lambda n: [{"hw_change": "shared cache"},
+                   *[{"hw_change": f"{ways} weight ways", "split_buffers": True, "weight_ways": ways}
+                     for ways in (2, 4, 6)]]),
+    Experiment(
+        "output_bypass",
+        "Does bypassing output writes reduce cache pollution, traffic, or stalls?",
+        feature_traces,
+        lambda n: [{"hw_change": "output cached"},
+                   {"hw_change": "output bypassed", "bypass_output": True}]),
+    Experiment(
+        "flush",
+        "How much traffic and modeled time comes from flushing dirty lines at the end?",
+        feature_traces,
+        lambda n: [{"hw_change": "no final flush", "flush": False},
+                   {"hw_change": "final flush", "flush": True}]),
+    Experiment(
+        "timing",
+        "How sensitive are modeled cycles to hit latency, DRAM miss penalty, and bandwidth?",
+        feature_traces,
+        timing_changes),
 ]}

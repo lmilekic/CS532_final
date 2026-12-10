@@ -12,7 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
-from trace_gen import (
+from .trace_gen import (
     ACTIVATION,
     BASE_A,
     BASE_B,

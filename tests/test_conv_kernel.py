@@ -2,15 +2,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from conv_kernel import (
+from mlcache.conv_kernel import (
     convolution2d,
     convolution2d_multichannel,
     generate_convolution_trace,
     generate_multichannel_convolution_trace,
     multichannel_convolution_trace_filename,
 )
-from report import add_metrics, parse_trace
-from trace_gen import (
+from mlcache.report import add_metrics, parse_trace
+from mlcache.trace_gen import (
     ACTIVATION,
     BASE_A,
     BASE_B,
