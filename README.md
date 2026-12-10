@@ -107,6 +107,10 @@ make sweep
 | `layout_order` | loop order × layout | How do layout and loop order interact? |
 | `precision_line` | precision × line size | Does narrower data interact with line size? |
 | `sw_vs_hw` | each single software change × each single hardware change | Which change buys the most DRAM and stall reduction? |
+| `split_buffers` | shared cache vs 2/4/6 weight ways | How does tensor-way partitioning affect traffic and stalls? |
+| `output_bypass` | cached vs bypassed outputs | Does bypassing output writes reduce cache pollution, traffic, or stalls? |
+| `flush` | final flush off vs on | How much dirty-line writeback is left at trace end? |
+| `timing` | hit latency, miss penalty, and DRAM bandwidth varied one at a time | How sensitive are modeled cycles to timing assumptions? |
 
 ```sh
 make sweep SWEEP_ARGS="--sizes 64 128 --label writeup"    # the run for the write-up
@@ -125,7 +129,9 @@ Each sweep directory holds:
 | `figures/` | The charts (seaborn heatmaps, roofline, 3C breakdowns, prefetch efficiency, …) |
 | `summary.md` | Per experiment: its question, figures, tables, and mechanical observations such as the largest single gain and where gains fall below 10% |
 
-**Baseline hardware**, used for every setting an experiment doesn't vary: 64 B lines, 8-way, LRU, no prefetch, default timing, and `--flush` always on, so dirty lines left at the end count as DRAM writes. Cache sizes scale with the matrix size N: experiments that sweep capacity use powers of two from N²/2 to 8·N² bytes (the fp32 footprint is 12·N²), and experiments that hold it fixed use 2·N². Combinations the simulator rejects (for example a 128 B line in a 512 B, 8-way cache) are skipped with a warning.
+**Baseline hardware**, used for every setting an experiment doesn't vary: 64 B lines, 8-way, LRU, no prefetch, default timing, and final flush enabled. Hardware-focused comparisons cover untiled and tiled 16×16 GEMM traces plus 32×32, 4-input-channel/4-output-channel convolution traces in NCHW and NHWC. The convolution traces participate in line-size, replacement-policy, prefetch-distance, split-buffer, output-bypass, flush, and timing comparisons; the new feature comparisons use a 32 KiB cache (the 128×128 GEMM baseline capacity) across both kernel types. Split-buffer experiments vary weight allocation while keeping the total cache at 8 ways. Timing parameters are varied independently around the default (hit latency 1 cycle, miss penalty 100 cycles, DRAM bandwidth 16 B/cycle). The flush-off result excludes dirty lines still resident at trace end, so compare it as an end-of-trace writeback accounting control, not as a complete writeback-inclusive workload. Cache sizes scale with the matrix size N: experiments that sweep capacity use powers of two from N²/2 to 8·N² bytes (the fp32 footprint is 12·N²), and experiments that hold it fixed use 2·N². Combinations the simulator rejects (for example a 128 B line in a 512 B, 8-way cache) are skipped with a warning.
+
+The output/debug switches (`--json`, `--csv`, `--no-header`, `--dump`) do not change cache behavior and are not performance-sweep axes; CSV is used for sweep collection, while the switches can be validated independently.
 
 Traces are shared between sweeps in `output/sweeps/traces/` and regenerated when `mlcache/trace_gen.py` is newer than they are. Tiled traces with a blocked layout use the tile size as the block size.
 

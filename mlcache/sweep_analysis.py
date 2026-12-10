@@ -411,7 +411,7 @@ def fig_assoc_policy(df, figdir):
         sub = df[df["n"] == n]
         labels, assocs = label_order(sub), sorted(sub["associativity"].unique())
         policies = list(dict.fromkeys(sub["policy"]))
-        fig, axes = plt.subplots(1, len(labels), figsize=(3.8 * len(labels), 3.8), sharey=True, squeeze=False)
+        fig, axes = plt.subplots(1, len(labels), figsize=(3.8 * len(labels), 3.8), squeeze=False)
         for ax, label in zip(axes[0], labels):
             for i, policy in enumerate(policies):
                 v = sub[(sub["label"] == label) & (sub["policy"] == policy)].sort_values("associativity")
@@ -438,6 +438,17 @@ def fig_assoc_policy(df, figdir):
                      fontweight="bold")
         figs.append(_save(fig, figdir / f"assoc_policy_3c_N{n}.png",
                           f"{n}×{n}: compulsory / conflict / capacity misses vs associativity under LRU"))
+
+        tiled_lru = lru[lru["label"] == "tiled T=16"].sort_values("associativity")
+        if not tiled_lru.empty:
+            fig, ax = plt.subplots(figsize=(7, 4.5))
+            _three_c_bars(ax, tiled_lru, [str(a) for a in tiled_lru["associativity"]])
+            ax.set_xlabel("Associativity (ways)")
+            ax.set_ylabel("Misses (thousands)")
+            ax.legend()
+            ax.set_title(f"3C miss classification: tiled T=16 — {n}×{n}", loc="left")
+            figs.append(_save(fig, figdir / f"assoc_policy_3c_tiled_N{n}.png",
+                              f"{n}×{n} tiled GEMM: compulsory, conflict, and capacity misses by associativity under LRU"))
     return figs
 
 
@@ -658,6 +669,83 @@ def fig_sw_vs_hw_all(df, figdir):
     return fig_sw_vs_hw(df, figdir) + fig_roofline(df, figdir)
 
 
+# --- Stage 2 feature comparisons ---------------------------------------------------
+
+FEATURE_METRICS = {
+    "split_buffers": [("dram_bytes", "DRAM traffic (B)"),
+                      ("memory_stall_cycles", "Memory stall cycles")],
+    "output_bypass": [("dram_bytes", "DRAM traffic (B)"),
+                      ("memory_stall_cycles", "Memory stall cycles")],
+    "flush": [("dram_bytes_written", "DRAM bytes written"),
+              ("memory_stall_cycles", "Memory stall cycles")],
+    "timing": [("total_cycles", "Total modeled cycles"),
+               ("memory_stall_cycles", "Memory stall cycles"),
+               ("dram_bytes", "DRAM traffic (B)")],
+}
+
+
+def fig_feature_comparison(df, figdir, experiment):
+    figs = []
+    metrics = FEATURE_METRICS[experiment]
+    for n in _sizes(df):
+        subset = df[df["n"] == n]
+        for label in label_order(subset):
+            rows = subset[subset["label"] == label]
+            changes = list(dict.fromkeys(rows["hw_change"]))
+            rows = rows.set_index("hw_change").reindex(changes)
+            if rows["workload"].iloc[0] == "convolution":
+                workload = (f"{int(rows['input_height'].iloc[0])}×"
+                            f"{int(rows['input_width'].iloc[0])} convolution")
+            else:
+                workload = f"{int(rows['matrix_size'].iloc[0])}×{int(rows['matrix_size'].iloc[0])} GEMM"
+            fig, axes = plt.subplots(1, len(metrics), figsize=(5 * len(metrics), 4.5))
+            if len(metrics) == 1:
+                axes = [axes]
+            for ax, (metric, ylabel) in zip(axes, metrics):
+                values = rows[metric]
+                bars = ax.bar(range(len(changes)), values, color=COLORS[0])
+                ax.set_xticks(range(len(changes)), changes, rotation=35, ha="right")
+                ax.set_ylabel(ylabel)
+                ax.set_title(ylabel, loc="left")
+                if values.max() > 0 and values.min() > 0 and values.max() / values.min() >= 100:
+                    ax.set_yscale("log")
+                ax.bar_label(bars, labels=[f"{v:,.3g}" for v in values], fontsize=7, padding=2)
+            fig.suptitle(f"{experiment.replace('_', ' ').title()} — {label}, {workload}", x=0.01,
+                         ha="left", fontsize=13, fontweight="bold")
+            safe_label = "".join(c if c.isalnum() else "_" for c in label).strip("_")
+            filename = f"{experiment}_N{n}_{safe_label}.png"
+            figs.append(_save(fig, figdir / filename,
+                              f"{workload} ({label}): measured metrics across {experiment.replace('_', ' ')} settings"))
+    return figs
+
+
+def _feature_figure(experiment):
+    return lambda df, figdir: fig_feature_comparison(df, figdir, experiment)
+
+
+def notes_feature_comparison(df):
+    lines = []
+    for n in _sizes(df):
+        sub = df[df["n"] == n]
+        for label in label_order(sub):
+            rows = sub[sub["label"] == label]
+            if rows["workload"].iloc[0] == "convolution":
+                workload = (f"{int(rows['input_height'].iloc[0])}×"
+                            f"{int(rows['input_width'].iloc[0])} convolution")
+            else:
+                workload = f"{int(rows['matrix_size'].iloc[0])}×{int(rows['matrix_size'].iloc[0])} GEMM"
+            lines += [f"**{workload} — {label}**", ""]
+            for metric, title in FEATURE_METRICS[rows["experiment"].iloc[0]]:
+                table = rows.set_index("hw_change")[[metric]].rename(columns={metric: title})
+                lines += [f"{title}:", "", md_table(table), ""]
+    if not lines:
+        return lines
+    if "flush" in set(df["experiment"]):
+        lines += ["Flush comparison caveat: disabling the final flush excludes dirty lines still resident "
+                  "at trace end; it is not a complete writeback-inclusive workload result.", ""]
+    return lines
+
+
 # --- Registry and summary ------------------------------------------------------------
 
 FIGURES = {
@@ -669,6 +757,10 @@ FIGURES = {
     "layout_order": fig_layout_order,
     "precision_line": fig_precision_line,
     "sw_vs_hw": fig_sw_vs_hw_all,
+    "split_buffers": _feature_figure("split_buffers"),
+    "output_bypass": _feature_figure("output_bypass"),
+    "flush": _feature_figure("flush"),
+    "timing": _feature_figure("timing"),
 }
 NOTES = {
     "sw_vs_cache": notes_sw_vs_cache,
@@ -679,6 +771,10 @@ NOTES = {
     "layout_order": notes_layout_order,
     "precision_line": notes_precision_line,
     "sw_vs_hw": notes_sw_vs_hw,
+    "split_buffers": notes_feature_comparison,
+    "output_bypass": notes_feature_comparison,
+    "flush": notes_feature_comparison,
+    "timing": notes_feature_comparison,
 }
 
 
